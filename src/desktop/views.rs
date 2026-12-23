@@ -78,7 +78,7 @@ impl Desktop {
             .overflow_y_scroll();
         for (i, p) in m.config.profiles.iter().enumerate() {
             let selected = i == self.selected;
-            let active = i == m.config.active && m.managed;
+            let active = i == m.config.active && m.managed && !self.offline;
             list = list.child(
                 row()
                     .id(("profile", i))
@@ -183,13 +183,18 @@ impl Desktop {
     }
 
     fn header(&self, m: &Manager, cx: &Context<Self>) -> Div {
-        let status = if !m.managed {
+        let running = m.enabled && !self.offline;
+        let status = if self.offline {
+            "无法连接后台，运行状态未知".to_owned()
+        } else if !m.managed {
             "未接管，使用系统 Hosts".to_owned()
-        } else if m.enabled {
+        } else if running {
             format!(
                 "正在运行    /    {}",
                 m.config.profiles[m.config.active].name
             )
+        } else if m.sandbox {
+            "沙箱服务已暂停".into()
         } else {
             "已暂停，网卡 DNS 已恢复".to_owned()
         };
@@ -199,7 +204,7 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(BORDER))
             .px_6()
-            .child(div().size(px(8.)).rounded_full().bg(rgb(if m.enabled {
+            .child(div().size(px(8.)).rounded_full().bg(rgb(if running {
                 GREEN
             } else {
                 0x98a2b3
@@ -207,7 +212,7 @@ impl Desktop {
             .child(
                 grow()
                     .truncate()
-                    .text_color(rgb(if m.enabled { GREEN } else { MUTED }))
+                    .text_color(rgb(if running { GREEN } else { MUTED }))
                     .child(status),
             )
             .when(m.sandbox, |e| {
@@ -217,10 +222,10 @@ impl Desktop {
             .child("全局开关")
             .child(
                 Switch::new("enabled")
-                    .checked(m.enabled)
+                    .checked(running)
                     .color(rgb(GREEN))
                     .accessibility_label("全局开关")
-                    .disabled(!m.managed || self.page != Page::Rules)
+                    .disabled(!m.managed || self.offline || self.page != Page::Rules)
                     .on_change(cx.listener(|s, on: &bool, _, cx| {
                         let on = *on;
                         s.apply(
@@ -254,6 +259,8 @@ impl Desktop {
             format!("独立上游   {}", fields::display(&p.upstreams))
         } else if !m.config.upstreams.is_empty() {
             format!("继承全局   {}", fields::display(&m.config.upstreams))
+        } else if m.sandbox {
+            "继承全局   ·   沙箱未配置上游".into()
         } else {
             "继承全局   ·   自动获取 DNS".into()
         };
@@ -395,6 +402,27 @@ impl Desktop {
                         ),
                     ),
             )
+            .when(
+                query.contains('.')
+                    && !query.contains('*')
+                    && query.parse::<std::net::IpAddr>().is_err(),
+                |e| {
+                    let addresses = crate::rules::lookup(p, &query);
+                    let text = if addresses.is_empty() {
+                        "本地试算未命中启用的规则，未发送 DNS 请求。".to_owned()
+                    } else {
+                        format!(
+                            "本地试算命中   {}",
+                            addresses
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    };
+                    e.child(hint(text).text_color(rgb(BLUE)).truncate())
+                },
+            )
             .child(table)
     }
 
@@ -502,7 +530,8 @@ impl Desktop {
                     .when(!global,|e|e.child(label("解析规则"))
                         .child(hint("每行一条，例如 127.0.0.1 *.dev.test # 备注。通配符只匹配子域名，行首加 ! 暂停规则。"))
                         .child(Textarea::new(&self.editor).min_h(px(172.)).h_full()))
-                    .when(global,|e|e.child(label("当前网络")).child(hint(m.network.clone())));
+                    .when(global,|e|e.child(label("当前网络")).child(hint(m.network.clone()))
+                        .when(!m.listeners.is_empty()&&!self.offline,|e|e.child(label("本地 DNS 监听地址")).child(hint(m.listeners.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")))));
             }
             Page::Rules => unreachable!(),
         }
@@ -513,6 +542,12 @@ impl Desktop {
             .p_6()
             .gap_4()
             .child(heading(title))
+            .when(self.stale_form, |e| {
+                e.child(
+                    hint("后台配置已变化。请复制需要保留的修改，取消后重新编辑。")
+                        .text_color(rgb(RED)),
+                )
+            })
             .child(body)
             .child(
                 row()
@@ -535,6 +570,7 @@ impl Desktop {
                         e.child(
                             Button::new("confirm")
                                 .label(submit)
+                                .disabled(self.stale_form)
                                 .when(danger, |b| b.danger())
                                 .when(!danger, |b| b.primary())
                                 .on_click(cx.listener(|s, _, _, cx| s.confirm(cx))),
