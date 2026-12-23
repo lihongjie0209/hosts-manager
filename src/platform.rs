@@ -9,7 +9,7 @@ use std::{
 #[cfg(windows)]
 mod adaptive;
 #[cfg(windows)]
-pub(crate) use adaptive::replan;
+pub(crate) use adaptive::{Transition, replan};
 
 #[cfg(any(target_os = "linux", test))]
 mod linux;
