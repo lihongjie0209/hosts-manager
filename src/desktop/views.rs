@@ -428,6 +428,7 @@ impl Desktop {
         };
         Some(
             row()
+                .w_full()
                 .px_4()
                 .h(px(44.))
                 .border_b_1()
