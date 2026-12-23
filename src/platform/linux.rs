@@ -3,6 +3,7 @@
 //! reboot automatically drops the override, leaving the saved profile intact.
 use super::*;
 use anyhow::bail;
+use std::{collections::HashSet, fs, path::Path};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub(super) struct Link {
@@ -32,9 +33,13 @@ fn active() -> Result<Vec<(String, String, String)>> {
         "show",
         "--active",
     ])?;
+    parse_active(&text)
+}
+
+fn parse_active(text: &str) -> Result<Vec<(String, String, String)>> {
     let mut links = Vec::new();
     for line in text.lines() {
-        let fields: Vec<_> = line.split(':').collect();
+        let fields: Vec<_> = line.splitn(3, ':').collect();
         ensure!(fields.len() == 3, "无法识别活动网卡");
         if fields[1] != "loopback" {
             links.push((
@@ -103,30 +108,135 @@ fn saved(uuid: &str) -> Result<Vec<Family>> {
     Ok(settings)
 }
 
-pub(super) fn capture() -> Result<(Link, Vec<IpAddr>)> {
-    let links = active()?;
-    ensure!(
-        links.len() == 1,
-        "请选择单一活动网络，暂不支持 VPN 或多个活动连接"
-    );
-    let (uuid, kind, device) = links.into_iter().next().unwrap();
-    ensure!(
-        matches!(
-            kind.as_str(),
-            "802-3-ethernet" | "802-11-wireless" | "ethernet" | "wifi"
-        ),
-        "仅支持 NetworkManager 管理的以太网或 Wi-Fi"
-    );
-    let saved = saved(&uuid)?;
-    let effective = effective(&device)?;
-    Ok((
-        Link {
-            device,
-            uuid,
-            saved,
-            effective: effective.clone(),
-        },
+// NetworkManager's GENERAL.DEFAULT may report only the preferred connection.
+// Include other live default routes too (for example Wi-Fi with a higher metric).
+fn default_devices(v4: &str, v6: &str) -> HashSet<String> {
+    let mut devices = HashSet::new();
+    for (table, ipv6) in [(v4, false), (v6, true)] {
+        for line in table.lines() {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let (device, flags) = match fields.as_slice() {
+                [dev, "00000000", _, flags, _, _, _, "00000000", ..] if !ipv6 => (*dev, *flags),
+                [
+                    "00000000000000000000000000000000",
+                    "00",
+                    _,
+                    "00",
+                    _,
+                    _,
+                    _,
+                    _,
+                    flags,
+                    dev,
+                ] if ipv6 => (*dev, *flags),
+                _ => continue,
+            };
+            // RTF_UP and not RTF_REJECT (including the kernel's IPv6 null route).
+            if u32::from_str_radix(flags, 16).is_ok_and(|v| v & 0x201 == 1) {
+                devices.insert(device.to_owned());
+            }
+        }
+    }
+    devices
+}
+
+fn snapshot(uuid: &str, device: &str) -> Result<Link> {
+    let state = nm(&["-g", "GENERAL.STATE", "device", "show", device])?;
+    ensure!(state.split_whitespace().next() == Some("100"), "网络未连接");
+    let saved = saved(uuid)?;
+    let effective = effective(device)?;
+    for family in &saved {
+        let runtime: Vec<_> = effective
+            .iter()
+            .copied()
+            .filter(|ip| ip.is_ipv4() == (family.version == 4))
+            .collect();
+        if family.ignore_auto {
+            ensure!(runtime == family.servers, "当前 DNS 与保存的手动设置不一致");
+        }
+    }
+    Ok(Link {
+        device: device.into(),
+        uuid: uuid.into(),
+        saved,
         effective,
+    })
+}
+
+fn candidates(
+    links: Vec<(String, String, String)>,
+    defaults: &HashSet<String>,
+    physical: impl Fn(&str) -> bool,
+    inspect: impl Fn(&str, &str) -> Result<Link>,
+) -> Vec<Candidate<Link>> {
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    for (uuid, _, _) in &links {
+        if !seen.insert(uuid.as_str()) {
+            duplicates.insert(uuid.clone());
+        }
+    }
+    links
+        .into_iter()
+        .map(|(uuid, kind, device)| {
+            let result = (|| {
+                ensure!(
+                    !duplicates.contains(&uuid),
+                    "同一连接配置用于多张网卡，无法唯一识别"
+                );
+                ensure!(
+                    matches!(
+                        kind.as_str(),
+                        "802-3-ethernet" | "802-11-wireless" | "ethernet" | "wifi"
+                    ),
+                    "不支持此类虚拟网卡或网络连接（{kind}）"
+                );
+                ensure!(
+                    !device.is_empty()
+                        && !device.contains('/')
+                        && !matches!(device.as_str(), "." | "..")
+                        && physical(&device),
+                    "虚拟网卡或无法确认物理设备"
+                );
+                inspect(&uuid, &device)
+            })();
+            let smart = defaults.contains(&device) && result.is_ok();
+            let reason = result.as_ref().err().map(ToString::to_string);
+            let name = if device.is_empty() { kind } else { device };
+            let link = result.ok();
+            let ips = link
+                .as_ref()
+                .map(|l| l.effective.clone())
+                .unwrap_or_default();
+            Candidate {
+                adapter: Adapter {
+                    id: uuid,
+                    name,
+                    smart,
+                    reason,
+                },
+                link,
+                ips,
+            }
+        })
+        .collect()
+}
+
+pub(super) fn discover() -> Result<Vec<Candidate<Link>>> {
+    let defaults = default_devices(
+        &fs::read_to_string("/proc/net/route").unwrap_or_default(),
+        &fs::read_to_string("/proc/net/ipv6_route").unwrap_or_default(),
+    );
+    Ok(candidates(
+        active()?,
+        &defaults,
+        |dev| {
+            Path::new("/sys/class/net")
+                .join(dev)
+                .join("device")
+                .exists()
+        },
+        snapshot,
     ))
 }
 
@@ -194,10 +304,17 @@ impl Link {
             .iter()
             .any(|(id, _, name)| id == &self.uuid && name == &self.device)
         {
+            ensure!(
+                !links.iter().any(|(id, _, _)| id == &self.uuid),
+                "原活动连接的设备名称已改变"
+            );
             ensure!(!enable, "原活动连接已断开");
             return Ok(());
         }
-        ensure!(!enable || links.len() == 1, "活动网卡已变更");
+        ensure!(
+            !enable || links.iter().filter(|(id, _, _)| id == &self.uuid).count() == 1,
+            "原活动连接已无法唯一识别"
+        );
         let current = effective(&self.device)?;
         let desired = self.desired();
         if !enable && !current.iter().any(|ip| desired.contains(ip)) {
@@ -240,6 +357,60 @@ pub(super) fn flush() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_defaults_and_manual_candidates_are_independent() {
+        let defaults = default_devices(
+            "eth0 00000000 01020304 0003 0 0 100 00000000
+eth1 00000000 00000000 0001 0 0 0 FFFFFF00
+veth0 00000000 01020304 0003 0 0 101 00000000",
+            "00000000000000000000000000000000 00 00 00 00 00 00 00 00000003 wlan0
+00000000000000000000000000000000 00 00 00 00 00 00 00 00200200 lo",
+        );
+        assert!(!defaults.contains("lo"));
+        let links = parse_active(
+            "a:ethernet:eth0
+b:802-11-wireless:wlan0
+c:802-3-ethernet:eth1
+d:ethernet:veth0
+e:vpn:tun0
+f:loopback:lo
+g:ethernet:eth2",
+        )
+        .unwrap();
+        let list = candidates(
+            links,
+            &defaults,
+            |dev| dev != "veth0",
+            |uuid, dev| {
+                ensure!(dev != "eth2", "不支持分域 DNS");
+                Ok(Link {
+                    device: dev.into(),
+                    uuid: uuid.into(),
+                    saved: vec![],
+                    effective: ips("192.0.2.1")?,
+                })
+            },
+        );
+        assert_eq!(list.len(), 6);
+        assert!(list[0].adapter.smart && list[1].adapter.smart);
+        assert_eq!(list[0].adapter.id, "a");
+        assert_eq!(list[0].ips, ips("192.0.2.1").unwrap());
+        assert!(!list[2].adapter.smart && list[2].adapter.reason.is_none());
+        assert_eq!(list[2].adapter.name, "eth1");
+        assert_eq!(list[2].link.as_ref().unwrap().args(true)[2], "eth1");
+        for candidate in &list[3..] {
+            assert!(!candidate.adapter.smart);
+            assert!(candidate.adapter.reason.is_some() && candidate.link.is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_shared_active_profile_ids() {
+        let links = parse_active("a:ethernet:eth0\na:ethernet:eth1").unwrap();
+        let list = candidates(links, &HashSet::new(), |_| true, |_, _| unreachable!());
+        assert!(list.iter().all(|c| c.adapter.reason.is_some()));
+    }
+
     #[test]
     fn dual_stack_device_only() {
         let link = Link {
