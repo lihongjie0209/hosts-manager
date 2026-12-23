@@ -14,7 +14,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
-  CARGO_BUILD_JOBS: '2'
+  CARGO_BUILD_JOBS: '3'
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: '2'
 
 jobs:
   desktop:
@@ -57,30 +58,85 @@ jobs:
       - name: Load Rust toolchain from rust-toolchain.toml
         run: rustc --version --verbose
 
-      - name: Test
-        run: cargo test --locked
+      - name: Cache Rust build dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release
+          key: desktop-${{ matrix.platform }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            desktop-${{ matrix.platform }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
 
-      - name: Build desktop executable
-        run: cargo build --release --locked
+      - name: Build and test release binaries
+        run: |
+          cargo build --release --locked
+          cargo test --release --locked
 
-      # Preserve executable permissions inside the artifact ZIP on Unix.
       - name: Package Unix executable
         if: runner.os != 'Windows'
         run: |
-          mkdir dist
-          test -x target/release/hosts-manager
-          tar -czf dist/hosts-manager-${{ matrix.platform }}.tar.gz -C target/release hosts-manager
+          mkdir dist package
+          cp target/release/hosts-manager README.md scripts/sandbox.sh package/
+          mkdir package/assets && cp assets/hosts-manager.png package/assets/
+          cp -R docs package/
+          chmod +x package/hosts-manager package/sandbox.sh
+          tar -czf dist/hosts-manager-${{ matrix.platform }}.tar.gz -C package .
 
-      - name: Package Windows executable
+      - name: Verify Windows icon and package
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Path dist
-          Copy-Item -LiteralPath target/release/hosts-manager.exe -Destination dist/
+          New-Item -ItemType Directory -Path dist,package
+          Copy-Item target/release/hosts-manager.exe,README.md,scripts/sandbox.cmd package/
+          Copy-Item docs package/ -Recurse
+          New-Item -ItemType Directory -Path package/assets
+          Copy-Item assets/hosts-manager.png package/assets/
+          Add-Type -AssemblyName System.Drawing
+          $exe = (Resolve-Path package/hosts-manager.exe).Path
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe)
+          if (!$icon) { throw 'Missing application icon' }
+          $icon.Dispose()
+          Compress-Archive -Path package/* -DestinationPath dist/hosts-manager-${{ matrix.platform }}.zip
 
-      - name: Upload desktop executable
-        uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v6
         with:
           name: hosts-manager-${{ matrix.platform }}
           path: dist/
           if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: desktop
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: hosts-manager-*
+          merge-multiple: true
+          path: dist
+      - name: Verify artifacts and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
+          test "$TAG" = "v$version"
+          cd dist
+          unzip -tq hosts-manager-windows-x86_64.zip
+          for os in linux-x86_64 macos-arm64; do
+            tar -tzf "hosts-manager-$os.tar.gz" | grep -Fx './hosts-manager'
+          done
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          notes=(--generate-notes)
+          if [[ -f "../docs/releases/$TAG.md" ]]; then notes=(--notes-file "../docs/releases/$TAG.md"); fi
+          gh release create "$TAG" --verify-tag --title "Hosts Manager $TAG" "${notes[@]}" *.tar.gz *.zip SHA256SUMS.txt

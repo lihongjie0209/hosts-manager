@@ -1,3 +1,5 @@
+<img src="assets/hosts-manager.png" width="80" alt="Hosts Manager">
+
 # Hosts Manager
 
 Rust + GPUI Kit 桌面预览版。首次打开只读显示「系统 Hosts」。确认接管后，程序导入有效的自定义记录，备份原文件与网卡设置，运行回环 DNS 服务，并将系统 hosts 重置为界面显示的基础模板。不同系统和发行版的原厂文件会有差异，模板不能重建历史原文。撤销接管才会恢复备份原文。

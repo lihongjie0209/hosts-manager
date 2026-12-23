@@ -39,3 +39,6 @@ ksni = {version="=0.3.7",default-features=false,features=["blocking","async-io"]
 objc2 = {version="0.6.5",optional=true}
 objc2-foundation = {version="0.3.2",optional=true,default-features=false,features=["NSObject","NSString","std"]}
 objc2-app-kit = {version="0.3.2",optional=true,default-features=false,features=["objc2-core-foundation","NSStatusBar","NSStatusItem","NSMenu","NSMenuItem","NSStatusBarButton","NSButton","NSControl","NSView","NSResponder","std"]}
+
+[build-dependencies]
+embed-resource = "3"

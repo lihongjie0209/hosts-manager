@@ -3175,6 +3175,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "directories",
+ "embed-resource",
  "fs2",
  "gpui-kit",
  "hickory-proto",

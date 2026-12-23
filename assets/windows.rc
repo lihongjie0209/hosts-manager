@@ -1,0 +1,3 @@
+// GPUI loads resource 1 for the main window and the taskbar.
+1 ICON "hosts-manager.ico"
+2 ICON "paused.ico"

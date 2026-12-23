@@ -268,38 +268,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
     })
 }
 
-// A 32px rounded tile with a white H. Win32 expects a bottom-up BGRA image
-// and a monochrome AND mask with a set bit for each transparent pixel.
+// Owned handles, released on the tray thread after NIM_DELETE.
 fn icon(active: bool) -> HICON {
-    let mut mask = [0u8; 128];
-    let mut pixels = [0u8; 4096];
-    for y in 0..32usize {
-        for x in 0..32usize {
-            let (a, b) = (x.min(31 - x), y.min(31 - y));
-            let i = y * 32 + x;
-            if 7usize.saturating_sub(a).pow(2) + 7usize.saturating_sub(b).pow(2) > 49 {
-                mask[i / 8] |= 128 >> (i % 8);
-                continue;
-            }
-            let color = if ((7..12).contains(&a) && b >= 6) || (a >= 7 && b >= 14) {
-                [255; 4]
-            } else if active {
-                [216, 78, 29, 255]
-            } else {
-                [139, 116, 100, 255]
-            };
-            pixels[i * 4..i * 4 + 4].copy_from_slice(&color);
-        }
-    }
+    let resource = if active { 1usize } else { 2 };
     unsafe {
-        CreateIcon(
+        LoadImageW(
             GetModuleHandleW(null()),
-            32,
-            32,
-            1,
-            32,
-            mask.as_ptr(),
-            pixels.as_ptr(),
+            resource as *const u16,
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            0,
         )
     }
 }
