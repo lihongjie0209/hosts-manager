@@ -9,7 +9,9 @@ use hickory_proto::{
         rdata::{A, AAAA},
     },
 };
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
     net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     sync::{
@@ -18,7 +20,7 @@ use std::{
         mpsc::{self, SyncSender},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const WORKERS: usize = 16;
@@ -26,7 +28,150 @@ const POLL: Duration = Duration::from_millis(40);
 const ATTEMPT: Duration = Duration::from_millis(900);
 const MAX_FRAME: usize = u16::MAX as usize;
 
+const LOG_CAPACITY: usize = 500;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueryLog {
+    pub timestamp_ms: u64,
+    pub domain: String,
+    pub qtype: String,
+    pub profile: String,
+    pub source: String,
+    pub result: String,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Default)]
+struct Buffer {
+    enabled: bool,
+    generation: u64,
+    queries: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    rows: VecDeque<QueryLog>,
+}
+
+impl Buffer {
+    fn clear(&mut self) {
+        // In-flight queries must not repopulate a cleared or re-enabled log.
+        self.generation = self.generation.wrapping_add(1);
+        self.rows.clear();
+    }
+}
+
+/// Shared by all workers. Entries are never written to the recovery journal.
+#[derive(Clone, Default)]
+pub struct QueryLogs(Arc<Mutex<Buffer>>);
+
+impl QueryLogs {
+    pub fn set_enabled(&self, enabled: bool) {
+        let mut buffer = self.0.lock().unwrap();
+        buffer.enabled = enabled;
+        if !enabled {
+            buffer.clear();
+        }
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap().clear();
+    }
+
+    pub fn list(&self) -> Vec<QueryLog> {
+        self.0.lock().unwrap().rows.iter().cloned().collect()
+    }
+
+    /// Client DNS payloads only. TCP framing, upstream traffic and activation probes
+    /// are excluded. Clearing or disabling the log does not reset these totals.
+    pub fn counters(&self) -> (u64, u64, u64) {
+        let buffer = self.0.lock().unwrap();
+        (buffer.queries, buffer.rx_bytes, buffer.tx_bytes)
+    }
+
+    fn begin(&self, rx: usize) -> Option<u64> {
+        let mut buffer = self.0.lock().unwrap();
+        buffer.queries += 1;
+        buffer.rx_bytes += rx as u64;
+        buffer.enabled.then_some(buffer.generation)
+    }
+
+    fn sent(&self, tx: usize) {
+        self.0.lock().unwrap().tx_bytes += tx as u64;
+    }
+
+    fn push(&self, generation: u64, row: QueryLog) {
+        let mut buffer = self.0.lock().unwrap();
+        if buffer.enabled && buffer.generation == generation {
+            if buffer.rows.len() == LOG_CAPACITY {
+                buffer.rows.pop_back();
+            }
+            buffer.rows.push_front(row);
+        }
+    }
+}
+
+fn is_probe(domain: &str) -> bool {
+    // Match only the exact random label generated during service activation.
+    if domain.len() != 24 {
+        return false;
+    }
+    let lower = domain.to_ascii_lowercase();
+    lower
+        .strip_prefix("hm-")
+        .and_then(|s| s.strip_suffix(".test"))
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+enum Source {
+    Local,
+    Upstream(SocketAddr),
+    Failed(SocketAddr, anyhow::Error),
+    NoUpstream,
+    Unsupported,
+}
+
+fn summarize(reply: &Message, source: Source) -> (String, String) {
+    let mut result = format!("{:?}", reply.response_code()).to_ascii_uppercase();
+    let origin = match source {
+        Source::Local => "本地规则".to_owned(),
+        Source::Upstream(addr) => addr.to_string(),
+        Source::Failed(addr, error) => {
+            result.push_str(&format!(
+                " · {}",
+                error.to_string().chars().take(160).collect::<String>()
+            ));
+            addr.to_string()
+        }
+        Source::NoUpstream => "未配置上游".to_owned(),
+        Source::Unsupported => "不支持的请求".to_owned(),
+    };
+    if reply.truncated() {
+        result.push_str(" · 已截断");
+    } else if reply.response_code() == ResponseCode::NoError {
+        if reply.answers().is_empty() {
+            result.push_str(" · NODATA");
+        } else {
+            // Avoid logging TXT payloads, cookies, or unbounded answer sets.
+            let ips: Vec<_> = reply
+                .answers()
+                .iter()
+                .map(Record::data)
+                .filter(|data| matches!(data, RData::A(_) | RData::AAAA(_)))
+                .take(8)
+                .map(ToString::to_string)
+                .collect();
+            if ips.is_empty() {
+                result.push_str(&format!(" · {} 条记录", reply.answers().len()));
+            } else {
+                result.push_str(" · ");
+                result.push_str(&ips.join(", "));
+            }
+        }
+    }
+    (origin, result)
+}
+
 struct Snapshot {
+    profile: String,
     index: RuleIndex,
     upstreams: Vec<SocketAddr>,
 }
@@ -45,37 +190,78 @@ impl Snapshot {
             );
         }
         Ok(Self {
+            profile: profile.name.chars().take(256).collect(),
             index: RuleIndex::new(profile),
             upstreams,
         })
     }
 
-    fn answer(&self, raw: &[u8], tcp: bool) -> Result<Vec<u8>> {
+    fn answer(&self, raw: &[u8], tcp: bool, logs: &QueryLogs) -> Result<(Vec<u8>, bool)> {
+        let started = Instant::now();
         let request = Message::from_vec(raw)?;
         ensure!(
             request.message_type() == MessageType::Query,
             "expected query"
         );
+        let [query] = request.queries() else {
+            let reply = Message::error_msg(request.id(), request.op_code(), ResponseCode::FormErr);
+            return Ok((reply.to_vec()?, false));
+        };
+        let name = query.name().to_ascii();
+        let domain = name
+            .strip_suffix('.')
+            .filter(|d| !d.is_empty())
+            .unwrap_or(&name);
+        let counted = !is_probe(domain);
+        let generation = if counted { logs.begin(raw.len()) } else { None };
+        let (bytes, reply, source) = self.resolve(raw, tcp, &request, domain)?;
+        if let Some(generation) = generation {
+            let (source, result) = summarize(&reply, source);
+            logs.push(
+                generation,
+                QueryLog {
+                    timestamp_ms: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64,
+                    domain: domain.to_owned(),
+                    qtype: query.query_type().to_string(),
+                    profile: self.profile.clone(),
+                    source,
+                    result,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                },
+            );
+        }
+        Ok((bytes, counted))
+    }
+
+    fn resolve(
+        &self,
+        raw: &[u8],
+        tcp: bool,
+        request: &Message,
+        domain: &str,
+    ) -> Result<(Vec<u8>, Message, Source)> {
         let mut reply = Message::error_msg(request.id(), request.op_code(), ResponseCode::NoError);
         reply
             .set_recursion_available(true)
             .set_recursion_desired(request.recursion_desired());
-        let [query] = request.queries() else {
-            reply.set_response_code(ResponseCode::FormErr);
-            return Ok(reply.to_vec()?);
-        };
+        let query = &request.queries()[0];
         reply.add_query(query.clone());
         if request.op_code() != OpCode::Query || query.query_class() != DNSClass::IN {
             reply.set_response_code(ResponseCode::NotImp);
-            return Ok(reply.to_vec()?);
+            return Ok((reply.to_vec()?, reply, Source::Unsupported));
         }
         let limit = if tcp {
             MAX_FRAME
         } else {
             usize::from(request.max_payload()).clamp(512, 1232)
         };
-        let ips = self.index.lookup(&query.name().to_ascii());
+        let ips = self.index.lookup(domain);
+        let mut source = Source::Local;
         if ips.is_empty() {
+            source = Source::NoUpstream;
             // Preserve the original wire representation, including EDNS options.
             let deadline = Instant::now() + Duration::from_secs(3);
             for &upstream in &self.upstreams {
@@ -83,11 +269,15 @@ impl Snapshot {
                     break;
                 }
                 let end = deadline.min(Instant::now() + ATTEMPT);
-                if let Ok(bytes) = forward(upstream, raw, &request, tcp, end) {
-                    if bytes.len() <= limit {
-                        return Ok(bytes);
+                match forward(upstream, raw, request, tcp, end) {
+                    Ok((bytes, answer)) => {
+                        if bytes.len() <= limit {
+                            return Ok((bytes, answer, Source::Upstream(upstream)));
+                        }
+                        let truncated = reply.truncate();
+                        return Ok((truncated.to_vec()?, truncated, Source::Upstream(upstream)));
                     }
-                    return Ok(reply.truncate().to_vec()?);
+                    Err(error) => source = Source::Failed(upstream, error),
                 }
             }
             reply.set_response_code(ResponseCode::ServFail);
@@ -105,9 +295,10 @@ impl Snapshot {
         }
         let bytes = reply.to_vec()?;
         if bytes.len() > limit {
-            return Ok(reply.truncate().to_vec()?);
+            let truncated = reply.truncate();
+            return Ok((truncated.to_vec()?, truncated, source));
         }
-        Ok(bytes)
+        Ok((bytes, reply, source))
     }
 }
 
@@ -149,7 +340,7 @@ fn forward(
     request: &Message,
     tcp: bool,
     end: Instant,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, Message)> {
     let check = |bytes: &[u8]| -> Result<Message> {
         let r = Message::from_vec(bytes)?;
         ensure!(
@@ -178,15 +369,17 @@ fn forward(
         socket.set_read_timeout(Some(remaining(end)?))?;
         let n = socket.recv(&mut buf)?;
         buf.truncate(n);
-        if !check(&buf)?.truncated() {
-            return Ok(buf);
+        let reply = check(&buf)?;
+        if !reply.truncated() {
+            return Ok((buf, reply));
         }
     }
     let mut stream = TcpStream::connect_timeout(&addr, remaining(end)?)?;
     write_frame(&mut stream, raw, end)?;
     let bytes = read_frame(&mut stream, end)?;
-    ensure!(!check(&bytes)?.truncated(), "truncated TCP response");
-    Ok(bytes)
+    let reply = check(&bytes)?;
+    ensure!(!reply.truncated(), "truncated TCP response");
+    Ok((bytes, reply))
 }
 
 // Probe the root NS set, so no user domain is sent during activation.
@@ -199,8 +392,8 @@ pub(crate) fn check_upstream(pool: &[SocketAddr]) -> Result<()> {
     let wire = q.to_vec()?;
     let end = Instant::now() + Duration::from_secs(4);
     for addr in pool {
-        if let Ok(bytes) = forward(*addr, &wire, &q, false, end.min(Instant::now() + ATTEMPT))
-            && Message::from_vec(&bytes)?.response_code() == ResponseCode::NoError
+        if let Ok((_, reply)) = forward(*addr, &wire, &q, false, end.min(Instant::now() + ATTEMPT))
+            && reply.response_code() == ResponseCode::NoError
         {
             return Ok(());
         }
@@ -217,17 +410,24 @@ enum Job {
 }
 
 impl Job {
-    fn run(self, snapshot: &Snapshot) -> Result<()> {
+    fn run(self, snapshot: &Snapshot, logs: &QueryLogs) -> Result<()> {
         match self {
             Self::Udp(socket, addr, bytes) => {
-                socket.send_to(&snapshot.answer(&bytes, false)?, addr)?;
+                let (reply, counted) = snapshot.answer(&bytes, false, logs)?;
+                let written = socket.send_to(&reply, addr)?;
+                if counted {
+                    logs.sent(written);
+                }
             }
             Self::Tcp(mut stream) => {
                 // Accepted sockets can inherit nonblocking mode on Windows.
                 stream.set_nonblocking(false)?;
                 let bytes = read_frame(&mut stream, Instant::now() + ATTEMPT)?;
-                let reply = snapshot.answer(&bytes, true)?;
+                let (reply, counted) = snapshot.answer(&bytes, true, logs)?;
                 write_frame(&mut stream, &reply, Instant::now() + ATTEMPT)?;
+                if counted {
+                    logs.sent(reply.len());
+                }
             }
         }
         Ok(())
@@ -266,6 +466,15 @@ impl Server {
         profile: Profile,
         upstreams: Vec<SocketAddr>,
     ) -> Result<Self> {
+        Self::start_with_logs(addrs, profile, upstreams, QueryLogs::default())
+    }
+
+    pub fn start_with_logs(
+        addrs: &[SocketAddr],
+        profile: Profile,
+        upstreams: Vec<SocketAddr>,
+        logs: QueryLogs,
+    ) -> Result<Self> {
         ensure!(!addrs.is_empty(), "缺少 DNS 监听地址");
         let mut sockets = Vec::new();
         let mut bound = Vec::new();
@@ -292,13 +501,14 @@ impl Server {
         let (tx, rx) = mpsc::sync_channel::<Job>(WORKERS * 2);
         let rx = Arc::new(Mutex::new(rx));
         for _ in 0..WORKERS {
+            let logs = logs.clone();
             let (rx, stop, state) = (rx.clone(), server.stop.clone(), server.snapshot.clone());
             server.threads.push(thread::Builder::new().spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
                     let job = rx.lock().unwrap().recv_timeout(POLL);
                     let Ok(job) = job else { continue };
                     let snapshot = state.read().unwrap().clone();
-                    let _ = job.run(&snapshot);
+                    let _ = job.run(&snapshot, &logs);
                 }
             })?);
         }
@@ -473,24 +683,118 @@ mod tests {
                 .set_response_code(ResponseCode::NXDomain);
             write_frame(&mut stream, &msg.to_vec().unwrap(), end).unwrap();
         });
-        let server = Server::start(&["127.0.0.1:0".parse().unwrap()], profile(""), pool).unwrap();
+        let logs = QueryLogs::default();
+        logs.set_enabled(true);
+        let expected = pool[1].to_string();
+        let server = Server::start_with_logs(
+            &["127.0.0.1:0".parse().unwrap()],
+            profile(""),
+            pool,
+            logs.clone(),
+        )
+        .unwrap();
         assert_eq!(
             ask(server.addrs()[0], RecordType::A, false).response_code(),
             ResponseCode::NXDomain
         );
         upstream.join().unwrap();
+        let rows = logs.list();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].source, expected);
+        assert_eq!(rows[0].result, "NXDOMAIN");
+    }
+
+    #[test]
+    fn counters_and_logs_survive_profile_switches() {
+        let logs = QueryLogs::default();
+        let server = Server::start_with_logs(
+            &["127.0.0.1:0".parse().unwrap()],
+            profile("192.0.2.1 *.dev.test"),
+            vec![],
+            logs.clone(),
+        )
+        .unwrap();
+        let addr = server.addrs()[0];
+        let mut tx = ask(addr, RecordType::A, false).to_vec().unwrap().len();
+        assert!(logs.list().is_empty());
+        logs.set_enabled(true);
+        tx += ask(addr, RecordType::A, true).to_vec().unwrap().len();
+        let mut next = profile("");
+        next.name = "next".into();
+        server.update(next, vec![]).unwrap();
+        tx += ask(addr, RecordType::AAAA, false).to_vec().unwrap().len();
+        drop(server);
+        let entries = logs.list();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].profile, "next");
+        assert_eq!(entries[0].result, "SERVFAIL");
+        assert_eq!(entries[0].qtype, "AAAA");
+        assert_eq!(entries[1].profile, "test");
+        assert_eq!(entries[1].domain, "one.dev.test");
+        assert_eq!(entries[1].source, "本地规则");
+        assert!(entries[1].result.contains("192.0.2.1"));
+        logs.set_enabled(false);
+        assert!(logs.list().is_empty());
+        let rx = query(RecordType::A).to_vec().unwrap().len();
+        assert_eq!(logs.counters(), (3, (rx * 3) as u64, tx as u64));
+    }
+
+    #[test]
+    fn probes_are_invisible_and_clear_invalidates_pending_writes() {
+        let logs = QueryLogs::default();
+        logs.set_enabled(true);
+        let state = Snapshot::new(&[], &profile("192.0.2.41 *.test"), vec![]).unwrap();
+        let mut req = Message::new();
+        req.add_query(Query::query(
+            Name::from_ascii("HM-0123456789abcdef.TEST.").unwrap(),
+            RecordType::A,
+        ));
+        let (_, counted) = state.answer(&req.to_vec().unwrap(), false, &logs).unwrap();
+        assert!(!counted);
+        assert!(logs.list().is_empty());
+        assert_eq!(logs.counters(), (0, 0, 0));
+        let raw = query(RecordType::AAAA).to_vec().unwrap();
+        state.answer(&raw, false, &logs).unwrap();
+        let mut row = logs.list().pop().unwrap();
+        assert!(row.result.contains("NODATA"));
+        let old = logs.begin(1).unwrap();
+        logs.clear();
+        logs.push(old, row.clone());
+        assert!(logs.list().is_empty());
+        let generation = logs.begin(1).unwrap();
+        for i in 0..=500 {
+            row.timestamp_ms = i;
+            logs.push(generation, row.clone());
+        }
+        let entries = logs.list();
+        assert_eq!(entries.len(), 500);
+        assert_eq!(entries.first().unwrap().timestamp_ms, 500);
+        assert_eq!(entries.last().unwrap().timestamp_ms, 1);
+        logs.set_enabled(false);
+        logs.set_enabled(true);
+        logs.push(generation, row);
+        assert!(logs.list().is_empty());
     }
 
     #[test]
     fn refuses_external_listener_and_bad_packets() {
         assert!(Server::start(&["0.0.0.0:0".parse().unwrap()], profile(""), vec![]).is_err());
         let state = Snapshot::new(&[], &profile(""), vec![]).unwrap();
-        assert!(state.answer(&[1, 2, 3], false).is_err());
+        assert!(
+            state
+                .answer(&[1, 2, 3], false, &QueryLogs::default())
+                .is_err()
+        );
         let packet = Message::new().to_vec().unwrap();
         assert_eq!(
-            Message::from_vec(&state.answer(&packet, false).unwrap())
-                .unwrap()
-                .response_code(),
+            Message::from_vec(
+                &state
+                    .answer(&packet, false, &QueryLogs::default())
+                    .unwrap()
+                    .0
+            )
+            .unwrap()
+            .response_code(),
             ResponseCode::FormErr
         );
     }
