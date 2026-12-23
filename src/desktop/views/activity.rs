@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{WindowExt as _, tooltip::Tooltip};
 
 impl live::Status {
     pub(super) fn footer(&self) -> impl IntoElement {
@@ -247,7 +247,17 @@ impl Desktop {
                 (if system {
                     system_columns(["本地时间", "级别", "来源", "消息"])
                 } else {
-                    log_columns(["本地时间", "域名", "类型", "配置", "来源", "结果", "耗时"])
+                    columns(
+                        [
+                            "本地时间",
+                            "域名 / 配置",
+                            "解析来源",
+                            "结果",
+                            "上游耗时",
+                            "总耗时",
+                        ],
+                        QUERY_WIDTHS,
+                    )
                 })
                 .bg(rgb(SOFT))
                 .h(px(38.))
@@ -306,9 +316,13 @@ impl Desktop {
                 .flex_1(),
             );
         }
-        page.child(table).child(hint(format!(
-            "显示 {count} / {total} 条   ·   悬停查看完整记录"
-        )))
+        let help = if system {
+            "悬停查看完整记录"
+        } else {
+            "点击查看每次请求的地址、耗时和响应详情"
+        };
+        page.child(table)
+            .child(hint(format!("显示 {count} / {total} 条   ·   {help}")))
     }
 }
 
@@ -320,14 +334,19 @@ fn matches_log(log: &QueryLog, query: &str) -> bool {
             &log.profile,
             &log.source,
             &log.result,
+            &log.transport,
+            origin(log).0,
         ]
         .into_iter()
         .any(|s| s.to_lowercase().contains(query))
+        || log.attempts.iter().any(|a| {
+            a.address.to_string().contains(query)
+                || a.transport.to_lowercase().contains(query)
+                || a.outcome.to_lowercase().contains(query)
+        })
 }
 
-fn log_columns(cells: [&str; 7]) -> Div {
-    columns(cells, [84., 0., 55., 84., 78., 0., 65.])
-}
+const QUERY_WIDTHS: [f32; 6] = [68., 0., 142., 0., 78., 78.];
 
 fn system_columns(cells: [&str; 4]) -> Div {
     columns(cells, [122., 60., 110., 0.])
@@ -393,26 +412,196 @@ fn local_time(timestamp_ms: u64, format: &str) -> (String, String) {
     (time, date)
 }
 
+fn duration(us: u64) -> String {
+    if us < 1_000 {
+        format!("{us} µs")
+    } else {
+        format!("{:.2} ms", us as f64 / 1000.)
+    }
+}
+
+fn total_time(log: &QueryLog) -> String {
+    // Older records only carry whole milliseconds.
+    if log.elapsed_us == 0 && log.transport.is_empty() {
+        format!("{} ms", log.elapsed_ms)
+    } else {
+        duration(log.elapsed_us)
+    }
+}
+
+fn upstream_time(log: &QueryLog) -> String {
+    if log.attempts.is_empty() {
+        return "—".into();
+    }
+    let measured = duration(
+        log.attempts
+            .iter()
+            .fold(0u64, |sum, a| sum.saturating_add(a.elapsed_us)),
+    );
+    if log.result.contains("条中间尝试") {
+        format!("≥{measured}")
+    } else {
+        measured
+    }
+}
+
+fn origin(log: &QueryLog) -> (&str, &str) {
+    if log.source == "本地规则" {
+        ("固定 Hosts", "本地规则")
+    } else if let Some(address) = log.source.strip_prefix("分流 · ") {
+        ("域名 DNS 规则", address)
+    } else if log.source.parse::<std::net::SocketAddr>().is_ok() {
+        ("默认上游", &log.source)
+    } else {
+        (&log.source, "")
+    }
+}
+
+fn outcome_color(status: &str) -> u32 {
+    match status.split_whitespace().next().unwrap_or("") {
+        "NOERROR" => GREEN,
+        "NXDOMAIN" | "UDP" => 0x914000,
+        _ => RED,
+    }
+}
+
 fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
     let (time, date) = local_time(log.timestamp_ms, "%H:%M:%S");
-    let latency = format!("{} ms", log.elapsed_ms);
-    let detail = format!(
-        "{}   ·   {}\n{}   {}\n{}   ·   {}\n{}",
-        date, latency, log.qtype, log.domain, log.profile, log.source, log.result
-    );
-    log_columns([
-        &time,
-        &log.domain,
-        &log.qtype,
-        &log.profile,
-        &log.source,
-        &log.result,
-        &latency,
-    ])
-    .h(px(42.))
-    .id(("query-log", i))
-    .hover(|e| e.bg(rgb(SOFT)))
-    .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+    let (source, address) = origin(log);
+    let (status, detail) = log.result.split_once(" · ").unwrap_or((&log.result, ""));
+    let attempts = match log.attempts.len() {
+        0 => String::new(),
+        n => format!("{n} 次请求"),
+    };
+    let transport = format!("{}  {}", log.qtype, log.transport);
+    let cells = [
+        (time.as_str(), transport.as_str(), MUTED),
+        (&log.domain, &log.profile, INK),
+        (
+            source,
+            address,
+            if source == "域名 DNS 规则" {
+                BLUE
+            } else {
+                INK
+            },
+        ),
+        (status, detail, outcome_color(status)),
+        (&upstream_time(log), attempts.as_str(), INK),
+        (&total_time(log), "", INK),
+    ];
+    let mut item = row()
+        .w_full()
+        .h(px(58.))
+        .px_3()
+        .border_b_1()
+        .border_color(rgb(BORDER))
+        .text_size(px(13.));
+    for ((first, second, color), width) in cells.into_iter().zip(QUERY_WIDTHS) {
+        let column = if width == 0. {
+            col().flex_1().min_w_0()
+        } else {
+            col().w(px(width)).flex_none()
+        };
+        item = item.child(
+            column
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(rgb(color))
+                        .child(first.to_owned()),
+                )
+                .when(!second.is_empty(), |e| {
+                    e.child(hint(second.to_owned()).text_size(px(12.)).truncate())
+                }),
+        );
+    }
+    // Snapshot the displayed record. Incoming queries prepend rows while
+    // the inspector is open, so a list index would show unrelated attempts.
+    let record = log.clone();
+    item.id(("query-log", i))
+        .cursor_pointer()
+        .hover(|e| e.bg(rgb(SOFT)))
+        .on_click(move |_, window, cx| {
+            let log = record.clone();
+            let date = date.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .title("DNS 查询详情")
+                    .w(px(650.))
+                    .centered()
+                    .close_button(true)
+                    .child(query_detail(&log, &date))
+            });
+        })
+}
+
+fn query_detail(log: &QueryLog, date: &str) -> impl IntoElement + use<> {
+    let (source, address) = origin(log);
+    let transport = if log.transport.is_empty() {
+        "未记录"
+    } else {
+        &log.transport
+    };
+    let mut body = col()
+        .gap_3()
+        .id("attempts")
+        .max_h(px(360.))
+        .overflow_y_scroll()
+        .text_size(px(14.))
+        .child(label(format!("{}   {}", log.qtype, log.domain)))
+        .child(hint(format!(
+            "{date}   ·   {}   ·   客户端 {transport}",
+            log.profile
+        )))
+        .child(format!("{source}   {address}"))
+        .child(format!(
+            "{}   ·   总耗时 {}",
+            if log.attempts.is_empty() {
+                "上游耗时 —".into()
+            } else {
+                format!("上游累计 {}", upstream_time(log))
+            },
+            total_time(log)
+        ))
+        .child(
+            div()
+                .text_color(rgb(outcome_color(
+                    log.result.split_whitespace().next().unwrap_or(""),
+                )))
+                .child(log.result.clone()),
+        );
+    if log.attempts.is_empty() {
+        return body.child(hint(if log.source == "本地规则" {
+            "由本地规则直接响应，未请求上游。"
+        } else {
+            "无上游尝试记录。"
+        }));
+    }
+    body = body.child(label(format!("上游请求   {}", log.attempts.len())));
+    for (i, attempt) in log.attempts.iter().enumerate() {
+        body = body.child(
+            col()
+                .flex_none()
+                .bg(rgb(SOFT))
+                .rounded_md()
+                .p_3()
+                .gap_1()
+                .child(
+                    row()
+                        .child(hint(format!("#{}", i + 1)))
+                        .child(label(attempt.transport.clone()))
+                        .child(grow().child(attempt.address.to_string()))
+                        .child(duration(attempt.elapsed_us)),
+                )
+                .child(
+                    div()
+                        .text_color(rgb(outcome_color(&attempt.outcome)))
+                        .child(attempt.outcome.clone()),
+                ),
+        );
+    }
+    body
 }
 
 #[cfg(test)]
@@ -441,10 +630,41 @@ mod tests {
             source: "Local".into(),
             result: "::1".into(),
             elapsed_ms: 5,
+            transport: "UDP".into(),
+            elapsed_us: 5150,
+            attempts: vec![],
         };
-        for term in ["dev", "aaaa", "开发", "local", "::1", ""] {
+        for term in ["dev", "aaaa", "开发", "local", "::1", "udp", ""] {
             assert!(matches_log(&log, term));
         }
         assert!(!matches_log(&log, "other.test"));
+        assert_eq!(super::total_time(&log), "5.15 ms");
+        assert_eq!(super::upstream_time(&log), "—");
+        let mut legacy = log;
+        legacy.transport.clear();
+        legacy.elapsed_us = 0;
+        assert_eq!(super::total_time(&legacy), "5 ms");
+        legacy.source = "分流 · 10.0.0.1:53".into();
+        assert_eq!(super::origin(&legacy), ("域名 DNS 规则", "10.0.0.1:53"));
+        legacy.attempts = vec![
+            crate::dns::UpstreamAttempt {
+                address: "10.0.0.2:53".parse().unwrap(),
+                transport: "UDP".into(),
+                elapsed_us: 730,
+                outcome: "超时".into(),
+            },
+            crate::dns::UpstreamAttempt {
+                address: "10.0.0.1:53".parse().unwrap(),
+                transport: "TCP".into(),
+                elapsed_us: 1730,
+                outcome: "NOERROR".into(),
+            },
+        ];
+        assert_eq!(super::upstream_time(&legacy), "2.46 ms");
+        for term in ["tcp", "10.0.0.2", "超时", "域名 dns 规则"] {
+            assert!(matches_log(&legacy, term))
+        }
+        legacy.source = "[2001:db8::1]:53".into();
+        assert_eq!(super::origin(&legacy), ("默认上游", "[2001:db8::1]:53"));
     }
 }
