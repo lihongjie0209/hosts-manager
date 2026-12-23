@@ -6,6 +6,11 @@ use std::{
     process::Command,
 };
 
+#[cfg(windows)]
+mod adaptive;
+#[cfg(windows)]
+pub(crate) use adaptive::replan;
+
 #[cfg(any(target_os = "linux", test))]
 mod linux;
 #[cfg(any(target_os = "macos", test))]
@@ -48,6 +53,14 @@ pub(crate) struct Network {
     pub adapters: Vec<Adapter>,
     pub targets: Vec<String>,
     pub summary: String,
+    /// A verified Fake-IP endpoint, never a hardcoded DNS server.
+    #[serde(default)]
+    pub proxy: Option<SocketAddr>,
+    /// Network default only. Profile and global overrides stay in Config.
+    #[serde(default)]
+    pub defaults: Vec<SocketAddr>,
+    #[serde(default)]
+    pub issue: Option<String>,
 }
 
 impl Network {
@@ -164,12 +177,28 @@ fn demo() -> Vec<Candidate<os::Link>> {
 /// Privileged callers always enumerate again. The client never supplies a link
 /// snapshot, a system command, or the DNS values used for recovery.
 pub(crate) fn inspect(sandbox: bool, policy: Policy) -> (Network, Option<Snapshot>) {
+    let candidates = if sandbox { Ok(demo()) } else { os::discover() };
+    #[cfg(windows)]
+    let promote = windows::promote;
+    #[cfg(not(windows))]
+    fn promote(_: &mut [Candidate<os::Link>]) -> Option<SocketAddr> {
+        None
+    }
+    build_plan(sandbox, policy, candidates, promote)
+}
+
+fn build_plan(
+    sandbox: bool,
+    policy: Policy,
+    candidates: Result<Vec<Candidate<os::Link>>>,
+    promote: impl FnOnce(&mut [Candidate<os::Link>]) -> Option<SocketAddr>,
+) -> (Network, Option<Snapshot>) {
     let mut net = Network {
         policy,
         ..Default::default()
     };
     let result = (|| -> Result<Option<Snapshot>> {
-        let mut candidates = if sandbox { demo() } else { os::discover()? };
+        let mut candidates = candidates?;
         let mut counts = std::collections::HashMap::new();
         for c in &candidates {
             *counts.entry(c.adapter.id.clone()).or_insert(0usize) += 1;
@@ -187,8 +216,11 @@ pub(crate) fn inspect(sandbox: bool, policy: Policy) -> (Network, Option<Snapsho
                 }
             }
             a.smart &= a.reason.is_none();
-            net.adapters.push(a.clone());
         }
+        if !sandbox && net.policy == Policy::Smart {
+            net.proxy = promote(&mut candidates);
+        }
+        net.adapters = candidates.iter().map(|c| c.adapter.clone()).collect();
         let ids = selected(&net.policy, &net.adapters)?;
         let names = ids
             .iter()
@@ -207,7 +239,13 @@ pub(crate) fn inspect(sandbox: bool, policy: Policy) -> (Network, Option<Snapsho
         let (snapshot, dns) = if sandbox {
             (None, "沙箱 · 本机随机高端口 · 无默认上游".into())
         } else {
-            let pool = upstreams(ips)?;
+            // Mixing physical resolvers into the proxy pool would leak names
+            // to a different DNS provider on a transient tunnel timeout.
+            let pool = match net.proxy {
+                Some(endpoint) => vec![endpoint],
+                None => upstreams(ips)?,
+            };
+            net.defaults = pool.clone();
             let dns = pool
                 .iter()
                 .map(ToString::to_string)
@@ -228,6 +266,7 @@ pub(crate) fn inspect(sandbox: bool, policy: Policy) -> (Network, Option<Snapsho
         net.summary = format!(
             "{} · {names} · {dns}",
             match net.policy {
+                Policy::Smart if net.proxy.is_some() => "智能接管 · Mihomo Fake-IP",
                 Policy::Smart => "智能接管",
                 Policy::Manual(_) => "手动选择",
             }
