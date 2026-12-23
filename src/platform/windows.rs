@@ -3,7 +3,9 @@ use super::*;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Link {
-    guid: String,
+    pub(super) guid: String,
+    #[serde(default)]
+    pub(super) tunnel: bool,
     name: String,
     families: Vec<Family>,
 }
@@ -12,6 +14,10 @@ struct Family {
     version: u8,
     auto: bool,
     servers: Vec<IpAddr>,
+    // Read only from the new discovery. Never persist or inject registry text
+    // into the PowerShell command used to apply/restore an adapter.
+    #[serde(default, skip_serializing)]
+    dhcp: String,
 }
 
 fn ps(script: &str) -> Result<String> {
@@ -47,6 +53,8 @@ struct Discovered {
     guid: String,
     name: String,
     smart: bool,
+    #[serde(default)]
+    tunnel: bool,
     // Decode separately so even an unparseable address (e.g. scoped IPv6)
     // only disables this adapter and leaves the rest of the list intact.
     families: serde_json::Value,
@@ -70,6 +78,7 @@ fn candidates(json: &str) -> Result<Vec<Candidate<Link>>> {
                     ips.extend(families.iter().flat_map(|f| f.servers.iter().copied()));
                     Some(Link {
                         guid: item.guid,
+                        tunnel: item.tunnel,
                         name: item.name,
                         families,
                     })
@@ -90,6 +99,99 @@ fn candidates(json: &str) -> Result<Vec<Candidate<Link>>> {
 
 pub(super) fn discover() -> Result<Vec<Candidate<Link>>> {
     candidates(&ps(&format!("$snapshot=$null;{SCRIPT}"))?)
+}
+
+pub(super) fn promote(candidates: &mut [Candidate<Link>]) -> Option<SocketAddr> {
+    promote_if(candidates, crate::dns::probe_fake_ip)
+}
+
+fn promote_if(
+    candidates: &mut [Candidate<Link>],
+    probe: impl FnOnce(SocketAddr) -> bool,
+) -> Option<SocketAddr> {
+    let mut tunnels = candidates
+        .iter_mut()
+        .filter(|c| c.adapter.reason.is_none() && c.link.as_ref().is_some_and(|l| l.tunnel));
+    let candidate = tunnels.next()?;
+    if tunnels.next().is_some() {
+        return None;
+    }
+    let [IpAddr::V4(ip)] = candidate.ips.as_slice() else {
+        return None;
+    };
+    if !matches!(ip.octets(), [198, 18 | 19, _, _]) {
+        return None;
+    }
+    let addr = SocketAddr::new(IpAddr::V4(*ip), 53);
+    if !probe(addr) {
+        return None;
+    }
+    candidate.adapter.smart = true;
+    Some(addr)
+}
+
+fn dhcp_servers(text: &str) -> Option<Vec<IpAddr>> {
+    let ips = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<std::net::Ipv4Addr>().ok().map(IpAddr::V4))
+        .collect::<Option<Vec<_>>>()?;
+    upstreams(ips.clone()).ok()?;
+    Some(ips)
+}
+
+/// Reconstruct the original upstream and rollback data without treating our
+/// own loopback DNS as an upstream. An interface may have reverted just one
+/// family after a DHCP refresh, so validate all families before changing any.
+pub(super) fn reuse(current: &mut Candidate<Link>, old: &Link) -> Result<bool> {
+    let now = current.link.as_ref().context("无法核对原网卡设置")?;
+    ensure!(
+        now.guid == old.guid && now.tunnel == old.tunnel,
+        "网卡身份已变化"
+    );
+    ensure!(
+        now.families.len() == old.families.len(),
+        "{} 的 IP 协议已变化",
+        now.name
+    );
+    let mut restored = now.clone();
+    let mut owned = true;
+    for family in &mut restored.families {
+        let backup = old
+            .families
+            .iter()
+            .find(|b| b.version == family.version)
+            .context("原网卡地址族不匹配")?;
+        let local = match family.version {
+            4 => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            6 => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            _ => anyhow::bail!("无效地址族"),
+        };
+        if !family.auto && family.servers == [local] {
+            let dhcp = (backup.auto && family.version == 4)
+                .then(|| dhcp_servers(&family.dhcp))
+                .flatten();
+            *family = backup.clone();
+            if let Some(ips) = dhcp {
+                family.servers = ips;
+            }
+        } else {
+            ensure!(
+                family.auto == backup.auto && (family.auto || family.servers == backup.servers),
+                "{} 的 IPv{} DNS 已被外部修改，停止覆盖",
+                now.name,
+                family.version
+            );
+            owned = false;
+        }
+    }
+    current.ips = restored
+        .families
+        .iter()
+        .flat_map(|f| f.servers.iter().copied())
+        .collect();
+    current.link = Some(restored);
+    Ok(owned)
 }
 
 impl Link {
@@ -147,5 +249,79 @@ mod tests {
         let link:Link=serde_json::from_str(r#"{"name":"Wi-Fi","guid":"01234567-89ab-cdef-0123-456789abcdef","families":[{"version":4,"servers":["192.0.2.1"],"auto":true},{"version":6,"servers":["2001:db8::1"],"auto":false}]}"#).unwrap();
         assert!(link.families[0].auto);
         assert!(!link.families[1].auto);
+    }
+
+    fn item(addr: &str, auto: bool, tunnel: bool) -> Candidate<Link> {
+        let json = serde_json::json!([{
+            "name":"Test","guid":"a","smart":false,"tunnel":tunnel,
+            "families":[{"version":4,"servers":[addr],"auto":auto}]
+        }]);
+        candidates(&json.to_string()).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn requires_one_verified_tunnel() {
+        let tunnel = || item("198.19.0.2", false, true);
+        let mut links = [item("192.0.2.1", true, false), tunnel()];
+        assert_eq!(promote_if(&mut links, |_| false), None);
+        assert!(!links[1].adapter.smart);
+        assert_eq!(
+            promote_if(&mut links, |_| true),
+            Some("198.19.0.2:53".parse().unwrap())
+        );
+        assert!(links[1].adapter.smart);
+        let mut multiple = tunnel();
+        multiple.ips.push("198.18.0.3".parse().unwrap());
+        for mut bad in [
+            vec![multiple],
+            vec![tunnel(), tunnel()],
+            vec![item("198.20.0.1", false, true)],
+            vec![item("198.18.0.2", false, false)],
+        ] {
+            assert!(promote_if(&mut bad, |_| panic!("unexpected DNS probe")).is_none());
+        }
+    }
+
+    #[test]
+    fn reuses_dhcp_backup_with_new_lease_or_fallback() {
+        let old = item("192.0.2.1", true, false).link.unwrap();
+        for (lease, expected) in [
+            ("192.0.2.2 192.0.2.3", "192.0.2.2"),
+            ("127.0.0.1", "192.0.2.1"),
+            ("invalid", "192.0.2.1"),
+        ] {
+            let mut current = item("127.0.0.1", false, false);
+            current.link.as_mut().unwrap().families[0].dhcp = lease.into();
+            assert!(reuse(&mut current, &old).unwrap());
+            assert_eq!(current.ips[0].to_string(), expected);
+            assert!(current.link.as_ref().unwrap().families[0].auto);
+            assert!(
+                !serde_json::to_string(&current.link)
+                    .unwrap()
+                    .contains("dhcp")
+            );
+        }
+        let mut automatic = item("192.0.2.4", true, false);
+        assert!(!reuse(&mut automatic, &old).unwrap());
+        assert_eq!(automatic.ips[0].to_string(), "192.0.2.4");
+    }
+
+    #[test]
+    fn protects_external_changes_and_partial_dual_stack() {
+        let mut old = item("192.0.2.1", false, false).link.unwrap();
+        assert!(!reuse(&mut item("192.0.2.1", false, false), &old).unwrap());
+        assert!(reuse(&mut item("192.0.2.2", false, false), &old).is_err());
+        assert!(reuse(&mut item("192.0.2.1", true, false), &old).is_err());
+        let mut partial = item("127.0.0.1", false, false);
+        let v6 = Family {
+            version: 6,
+            auto: true,
+            servers: vec![],
+            dhcp: String::new(),
+        };
+        old.families.push(v6.clone());
+        partial.link.as_mut().unwrap().families.push(v6);
+        assert!(!reuse(&mut partial, &old).unwrap());
+        assert_eq!(partial.ips[0].to_string(), "192.0.2.1");
     }
 }

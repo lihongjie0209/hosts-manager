@@ -3,6 +3,13 @@ $ErrorActionPreference = 'Stop'
 function Assert-NoNrpt {
     if (@(Get-DnsClientNrptPolicy -Effective).Count) { throw 'NRPT policy detected' }
 }
+function Test-ProxyTunnel($nic) {
+    # A matching name alone never selects a physical adapter. Rust additionally
+    # checks the advertised DNS address and verifies the responder.
+    $pattern = '^(?:Meta Tunnel|Mihomo|Clash(?: Meta| Verge)?)(?: #?\d+)?$'
+    return ($nic.Virtual -and !$nic.HardwareInterface -and
+        ($nic.Name -match $pattern -or $nic.InterfaceDescription -match $pattern))
+}
 function Read-Family($nic, $version, $entry) {
     $family = "IPv$version"
     $service = if ($version -eq 4) { 'Tcpip' } else { 'Tcpip6' }
@@ -18,7 +25,7 @@ function Read-Family($nic, $version, $entry) {
     if ($static.Count -and (($static -join ',') -ne ($servers -join ','))) {
         throw "Managed or unsupported DNS settings on $family"
     }
-    return @{version=$version;servers=$servers;auto=($static.Count -eq 0)}
+    return @{version=$version;servers=$servers;auto=($static.Count -eq 0);dhcp=($property.DhcpNameServer -join ' ')}
 }
 if ($null -eq $snapshot) {
     Assert-NoNrpt
@@ -41,6 +48,7 @@ if ($null -eq $snapshot) {
         $adapter = @{
             guid=([guid]$nic.InterfaceGuid).ToString()
             name=$nic.Name
+            tunnel=(Test-ProxyTunnel $nic)
             smart=($nic.HardwareInterface -and !$nic.Virtual -and $nic.ifIndex -in $routes)
             families=$null
         }
@@ -59,9 +67,13 @@ if ($null -eq $snapshot) {
     })
     ConvertTo-Json -InputObject $adapters -Compress -Depth 6
 } else {
-    $nic = @(Get-NetAdapter | Where-Object { [guid]$_.InterfaceGuid -eq [guid]$snapshot.guid })
+    $nic = @(Get-NetAdapter -IncludeHidden | Where-Object { [guid]$_.InterfaceGuid -eq [guid]$snapshot.guid })
+    # An ephemeral tunnel can be removed together with its virtual driver.
+    # Never skip a missing physical device, or follow a recycled interface index.
+    if (!$enable -and $snapshot.tunnel -and $nic.Count -eq 0) { return }
     if ($nic.Count -ne 1) { throw 'Original adapter unavailable' }
     $nic = $nic[0]
+    if ($snapshot.tunnel -and !(Test-ProxyTunnel $nic)) { throw 'Tunnel identity changed' }
     if ($enable) {
         Assert-NoNrpt
         if ($nic.Status -ne 'Up') { throw 'Selected adapter disconnected' }
