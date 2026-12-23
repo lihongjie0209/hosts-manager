@@ -519,7 +519,7 @@ impl Desktop {
                     body=body.child(hint(warning).text_color(rgb(0x914000)));
                 }
                 body=body.child(label("网络与原上游"))
-                    .child(div().bg(rgb(SOFT)).p_3().rounded_lg().child(m.network.clone()))
+                    .child(div().bg(rgb(SOFT)).p_3().rounded_lg().when(m.network.starts_with("暂不可接管"), |e| e.text_color(rgb(RED))).child(m.network.clone()))
                     .child(label("重置后的 Hosts 文件"))
                     .child(mono().bg(rgb(SOFT)).p_3().rounded_lg().child(m.baseline.clone()));
                 if !m.report.errors.is_empty(){
@@ -583,6 +583,7 @@ impl Desktop {
             Page::Rules => unreachable!(),
         }
         let danger = matches!(self.page, Page::Delete | Page::Undo);
+        let blocked = self.page == Page::Takeover && m.network.starts_with("暂不可接管");
         col()
             .flex_1()
             .min_h_0()
@@ -617,7 +618,7 @@ impl Desktop {
                         e.child(
                             Button::new("confirm")
                                 .label(submit)
-                                .disabled(self.stale_form || self.offline)
+                                .disabled(self.stale_form || self.offline || blocked)
                                 .when(danger, |b| b.danger())
                                 .when(!danger, |b| b.primary())
                                 .on_click(cx.listener(|s, _, _, cx| s.confirm(cx))),
