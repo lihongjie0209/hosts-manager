@@ -98,3 +98,6 @@ impl Stats {
         self.last = Some(now);
     }
 }
+
+#[cfg(windows)]
+mod network_watch;
