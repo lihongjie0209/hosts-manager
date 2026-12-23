@@ -1,0 +1,18 @@
+[package]
+name = "hosts-manager"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui-kit"]
+
+[dependencies]
+gpui-kit = { version = "=1.1.0", optional = true }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+idna = "1"
+hickory-proto = "0.25.2"
+fs2 = "0.4"
