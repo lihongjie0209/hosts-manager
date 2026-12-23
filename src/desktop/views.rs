@@ -91,7 +91,7 @@ impl Desktop {
         } else if m.sandbox {
             "继承全局   ·   沙箱未配置上游".into()
         } else {
-            "继承全局   ·   自动获取 DNS".into()
+            format!("继承全局   ·   {}", network::automatic(m))
         };
         let title = row()
             .flex_none()
@@ -503,6 +503,7 @@ impl Desktop {
                     .child(label("上游地址"))
                     .child(Input::new(&self.dns))
                     .child(hint(dns_hint))
+                    .when(!m.sandbox,|e|e.child(hint(network::automatic(m))))
                     .child(label("当前网络"))
                     .child(hint(m.network.clone()));
                 if !m.listeners.is_empty() && !self.offline {
@@ -607,6 +608,41 @@ impl Desktop {
                 .min_w_0()
                 .h_full()
                 .child(self.header(m, cx))
+                .when_some(
+                    m.issue.clone().or_else(|| self.network_notice.clone()),
+                    |e, text| {
+                        let problem = m.issue.is_some();
+                        e.child(
+                            row()
+                                .mx_6()
+                                .mt_3()
+                                .py_2()
+                                .px_3()
+                                .rounded_lg()
+                                .flex_none()
+                                .bg(rgb(if problem { 0xfff2d9 } else { 0xeaf0ff }))
+                                .text_color(rgb(if problem { 0x914000 } else { 0x2142a1 }))
+                                .child(
+                                    grow()
+                                        .id("network-notice")
+                                        .max_h(px(64.))
+                                        .overflow_y_scroll()
+                                        .child(text),
+                                )
+                                .when(!problem, |r| {
+                                    r.child(
+                                        Button::new("dismiss-notice")
+                                            .ghost()
+                                            .icon(IconName::Close)
+                                            .on_click(cx.listener(|s, _, _, cx| {
+                                                s.network_notice = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                    },
+                )
                 .when_some(self.error.clone(), |e, err| {
                     e.child(
                         row()

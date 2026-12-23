@@ -3,6 +3,18 @@ use gpui_kit::component::checkbox::Checkbox;
 
 const BYPASS: &str = "未选中的网卡将保留原 DNS，部分查询可能绕过本地规则。";
 
+pub(super) fn automatic(m: &Manager) -> String {
+    if let Some(proxy) = m.proxy
+        && m.policy == Policy::Smart
+    {
+        format!("Mihomo 自动上游 {proxy}")
+    } else if !m.defaults.is_empty() {
+        format!("网卡 DNS {}", fields::display(&m.defaults))
+    } else {
+        "自动获取 DNS".into()
+    }
+}
+
 fn tunnel(a: &Adapter) -> bool {
     a.reason.is_none()
         && !a.smart
@@ -24,7 +36,7 @@ impl Desktop {
             .flex_none()
             .child(
                 row()
-                    .child(label(format!("目标网卡与原上游  ·  {mode}")))
+                    .child(label(format!("目标网卡与自动上游  ·  {mode}")))
                     .child(grow())
                     .child(
                         nav(cx, "edit-targets", "调整网卡", Page::Adapters).icon(IconName::Network),
@@ -38,9 +50,14 @@ impl Desktop {
                     .when(blocked, |e| e.text_color(rgb(RED)))
                     .child(m.network.clone()),
             )
-            .child(hint(if m.adapters.iter().any(|a|tunnel(a) && !m.targets.contains(&a.id)){
-                "检测到未选中的代理网卡。系统可能优先使用它的 DNS，可在「调整网卡」中同时选择物理网卡和代理网卡。"
-            }else{BYPASS}).text_color(rgb(0x914000)))
+            .when_some(m.proxy.filter(|_| m.policy==Policy::Smart && !blocked), |e,proxy| {
+                e.child(col().gap_1().p_3().rounded_lg().bg(rgb(0xeaf0ff))
+                    .child(label("发现 Mihomo Fake-IP，将同时接管它的网卡").text_color(rgb(BLUE)))
+                    .child(hint(format!("全局和「系统 Hosts」默认使用 {proxy}，可手动更改。Mihomo 退出后，自动上游将切回物理网卡 DNS。"))))
+            })
+            .child(hint(if m.adapters.iter().any(|a| tunnel(a) && !m.targets.contains(&a.id)) {
+                "存在未选中的代理网卡，部分查询可能绕过本地规则。可在「调整网卡」中核对范围。"
+            } else { BYPASS }).text_color(rgb(0x914000)))
     }
 
     pub(super) fn adapter_settings(&self, m: &Manager, cx: &Context<Self>) -> Div {
@@ -124,7 +141,9 @@ impl Desktop {
             )
             .child(mode)
             .child(hint(if manual {
-                "可选择一张或多张可用网卡。"
+                "仅接管勾选的网卡，不自动添加其他网卡。"
+            } else if cfg!(windows) && !m.sandbox {
+                "跟踪默认路由和活动物理网卡。发现并验证 Mihomo Fake-IP 后会同时接管，退出后释放代理网卡。手动指定的上游保持不变。"
             } else {
                 "自动选择有默认路由且可安全恢复 DNS 的活动物理网卡。"
             }))
@@ -237,9 +256,9 @@ impl Desktop {
             page = page.child(item);
         }
         page.child(label(if m.enabled {
-            "当前接管范围与原上游"
+            "当前接管范围与自动上游"
         } else {
-            "已保存的目标网卡与原上游"
+            "已保存的目标网卡与自动上游"
         }))
         .child(
             hint(m.network.clone()).when(m.network.starts_with("暂不可接管"), |e| {
