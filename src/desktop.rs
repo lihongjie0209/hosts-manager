@@ -28,6 +28,10 @@ pub fn run(manager: Manager) {
                 theme.button_primary_hover = theme.primary_hover;
                 theme.button_primary_active = theme.primary_active;
                 theme.button_primary_foreground = theme.primary_foreground;
+                theme.button_danger = rgb(0xb42318).into();
+                theme.button_danger_hover = rgb(0x912018).into();
+                theme.button_danger_active = rgb(0x7a271a).into();
+                theme.button_danger_foreground = rgb(0xffffff).into();
             });
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -208,7 +212,9 @@ impl Desktop {
             });
             self.dns = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder(if page == Page::Global {
+                    .placeholder(if page == Page::Global && m.sandbox {
+                        "沙箱无默认上游"
+                    } else if page == Page::Global {
                         "自动使用网络提供的 DNS"
                     } else {
                         "继承全局上游"
