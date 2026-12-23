@@ -565,6 +565,11 @@ fn launch_desktop(sandbox: Option<&Path>, action: &str) -> Result<()> {
     } else if manager.network.starts_with("暂不可接管") {
         manager.event("警告", "网卡", &manager.network);
     }
-    crate::desktop::run(manager, action == "--background", action == "--show-logs");
+    crate::desktop::run(
+        manager,
+        action == "--background",
+        action == "--show-logs",
+        matches!(action, "--show-logs" | "--window"),
+    );
     Ok(())
 }

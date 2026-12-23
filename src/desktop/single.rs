@@ -156,8 +156,9 @@ impl Desktop {
         };
         // Input events update the unsaved indicator without waiting for service polling.
         for field in [&form.domain, &form.ip, &form.servers, &form.comment] {
-            cx.subscribe(field, |_, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+            cx.subscribe(field, |s, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) && s.page == Page::Single {
+                    s.error = None;
                     cx.notify();
                 }
             })
@@ -242,7 +243,7 @@ impl Desktop {
             .value(cx)
             .and_then(|rule| put(&mut profile.rules, f.index, rule))
         {
-            self.report_error(format!("{e:#}"), cx);
+            self.report_error(e.to_string(), cx);
             return;
         }
         self.save(config, self.selected, cx);
@@ -425,6 +426,8 @@ impl Desktop {
                 Button::new("save-single")
                     .label(if f.deleting {
                         "确认删除"
+                    } else if cfg!(target_os = "macos") {
+                        "保存   ⌘S"
                     } else {
                         "保存   Ctrl+S"
                     })
@@ -437,7 +440,7 @@ impl Desktop {
             .w(px(318.))
             .flex_none()
             .h_full()
-            .min_h(px(470.))
+            .min_h_0()
             .bg(rgb(0xffffff))
             .text_color(rgb(GRAPHITE))
             .text_size(px(13.))
@@ -446,6 +449,18 @@ impl Desktop {
             .border_color(rgb(BORDER))
             .child(header)
             .child(body)
+            .when_some(self.error.clone(), |e, err| {
+                e.child(
+                    hint(err)
+                        .id("single-error")
+                        .flex_none()
+                        .max_h(px(70.))
+                        .overflow_y_scroll()
+                        .text_color(rgb(RED))
+                        .bg(rgb(0xfff1f0))
+                        .p_3(),
+                )
+            })
             .child(footer)
     }
 }

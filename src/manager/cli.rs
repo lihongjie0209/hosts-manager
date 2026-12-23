@@ -77,7 +77,7 @@ fn dispatch(opts: &mut Options, args: impl Iterator<Item = OsString>) -> Result<
         ["help" | "-h" | "--help", ..] | [_, "--help" | "-h"] => {
             return Ok(json!(SKILL.split("## 操作示例").next().unwrap_or(SKILL)));
         }
-        [] | ["--show-logs" | "--background"] => {
+        [] | ["--show-logs" | "--background" | "--window"] => {
             ensure!(
                 !opts.json && opts.revision.is_none(),
                 "请指定命令，例如 status"

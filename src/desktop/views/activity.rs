@@ -691,7 +691,9 @@ fn query_detail(log: &QueryLog, cx: &Context<Desktop>) -> Div {
                         .primary()
                         .w_full()
                         .label(action)
-                        .on_click(cx.listener(move |s, _, w, cx| s.from_query(&record, w, cx))),
+                        .on_click(
+                            cx.listener(move |s, _, w, cx| s.open_query_rule(&record, w, cx)),
+                        ),
                 ),
         )
 }

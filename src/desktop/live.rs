@@ -120,6 +120,9 @@ impl Desktop {
         };
         self.generation += 1;
         self.offline = manager.network.starts_with("后台已退出");
+        if !manager.settings.logging {
+            self.inspected = None;
+        }
         let replaced = previous.managed != manager.managed;
         let changed = previous.config != manager.config;
         match self.page {

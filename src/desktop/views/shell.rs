@@ -155,7 +155,11 @@ impl Desktop {
                     .disabled(
                         !m.managed
                             || self.offline
-                            || !matches!(self.page, Page::Rules | Page::Logs | Page::SystemLogs),
+                            || !matches!(
+                                self.page,
+                                Page::Rules | Page::Logs | Page::SystemLogs | Page::Adapters
+                            )
+                            || (self.page == Page::Adapters && self.dirty(cx)),
                     )
                     .on_change(cx.listener(|s, on: &bool, _, cx| {
                         let on = *on;
@@ -199,7 +203,7 @@ impl Desktop {
                     .child(
                         rail_row(icon, profile.name.clone(), selected).when(current, |e| {
                             e.child(
-                                label(if m.enabled { "生效" } else { "待启用" })
+                                label(if m.enabled { "生效" } else { "暂停" })
                                     .text_size(px(12.))
                                     .flex_none()
                                     .text_color(rgb(if m.enabled { ACTIVE } else { SECONDARY })),

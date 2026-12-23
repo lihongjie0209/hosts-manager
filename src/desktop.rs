@@ -22,18 +22,18 @@ use gpui_kit::{
     *,
 };
 
-pub fn run(manager: Manager, background: bool, show_logs: bool) {
+pub fn run(manager: Manager, background: bool, show_logs: bool, window_only: bool) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
             Theme::update(cx, |theme| {
-                theme.primary = rgb(0x315ad8).into();
-                theme.ring = rgb(0x587ae1).into();
+                theme.primary = rgb(0x007c68).into();
+                theme.ring = rgb(0x008771).into();
                 theme.radius = px(7.);
-                theme.primary_hover = rgb(0x264abe).into();
-                theme.primary_active = rgb(0x213b9d).into();
+                theme.primary_hover = rgb(0x006854).into();
+                theme.primary_active = rgb(0x005748).into();
                 theme.primary_foreground = rgb(0xffffff).into();
                 theme.button_primary = theme.primary;
                 theme.button_primary_hover = theme.primary_hover;
@@ -66,10 +66,10 @@ pub fn run(manager: Manager, background: bool, show_logs: bool) {
                     }
                     let mut notice = None;
                     let mut flags = |m: &Manager| {
-                        if !show_logs {
+                        if !window_only {
                             notice = network.poll(notices::NetworkState::read(m), Instant::now());
                         }
-                        (m.settings.tray && !show_logs, m.managed, m.enabled)
+                        (m.settings.tray && !window_only, m.managed, m.enabled)
                     };
                     let state = match &visible {
                         Some((_, view)) => {
@@ -243,7 +243,7 @@ pub(crate) fn open_window(
     show_logs: bool,
     cx: &mut App,
 ) -> Task<Result<(AnyWindowHandle, Entity<Desktop>)>> {
-    let bounds = Bounds::centered(None, size(px(1100.), px(740.)), cx);
+    let bounds = Bounds::centered(None, size(px(1220.), px(760.)), cx);
     let options = WindowOptions {
         titlebar: Some(TitlebarOptions {
             appears_transparent: cfg!(windows),
@@ -287,7 +287,20 @@ enum Page {
     Delete,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleFilter {
+    All,
+    Ip,
+    Dns,
+    Wildcard,
+    Disabled,
+}
+
 pub(crate) struct Desktop {
+    _shortcuts: Subscription,
+    filter: RuleFilter,
+    rule_scroll: UniformListScrollHandle,
+    inspected: Option<QueryLog>,
     pub(crate) manager: Option<Manager>,
     settings: Settings,
     log_filter: Entity<InputState>,
@@ -320,11 +333,46 @@ impl Desktop {
     }
 
     fn new(manager: Manager, w: &mut Window, cx: &mut Context<Self>) -> Self {
+        // The workspace may have no focused child after saving or dismissing the inspector.
+        let id = w.window_handle().window_id();
+        let view = cx.weak_entity();
+        let shortcuts = cx.intercept_keystrokes(move |event, w, cx| {
+            if w.window_handle().window_id() != id {
+                return;
+            }
+            let _ = view.update(cx, |s, cx| {
+                if s.manager.is_none() || s.discard_open {
+                    return;
+                }
+                let k = &event.keystroke;
+                let command = k.modifiers.control || k.modifiers.platform;
+                match (command, k.key.as_str(), s.page) {
+                    (true, "f", Page::Rules | Page::Single) => {
+                        w.focus(&s.search.read(cx).focus_handle(cx), cx)
+                    }
+                    (true, "f", Page::Logs) => w.focus(&s.log_filter.read(cx).focus_handle(cx), cx),
+                    (true, "f", Page::SystemLogs) => {
+                        w.focus(&s.system_filter.read(cx).focus_handle(cx), cx)
+                    }
+                    (true, "n", Page::Rules | Page::Single) => s.inspect_rule(None, w, cx),
+                    (true, "s", Page::Single) => s.save_single_shortcut(cx),
+                    (false, "escape", Page::Single) => s.navigate(Page::Rules, w, cx),
+                    (false, "escape", Page::Logs) if s.inspected.is_some() => {
+                        s.inspected = None;
+                        cx.notify()
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation()
+            });
+        });
         Self::watch_service(cx);
         Self::watch_system_logs(cx);
-        let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索规则或试算域名"));
-        cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
+        let search =
+            cx.new(|cx| InputState::new(w, cx).placeholder("搜索域名、目标、备注，或输入域名试算"));
+        cx.subscribe(&search, |s, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                s.rule_scroll = Default::default();
                 cx.notify()
             }
         })
@@ -348,6 +396,10 @@ impl Desktop {
         .detach();
         Self {
             page: Page::Rules,
+            _shortcuts: shortcuts,
+            filter: RuleFilter::All,
+            rule_scroll: Default::default(),
+            inspected: None,
             selected: manager.config.active,
             selection: Default::default(),
             settings: manager.settings.clone(),
@@ -425,6 +477,9 @@ impl Desktop {
             });
         }
         self.stale_form = false;
+        if page != Page::Logs {
+            self.inspected = None;
+        }
         self.page = page;
         self.error = None;
         if page == Page::SystemLogs || (page == Page::Logs && m.managed) {

@@ -8,6 +8,10 @@ Rust + GPUI Kit 桌面预览版。首次打开只读显示「系统 Hosts」。�
 
 ## 本版操作
 
+点选规则在右侧编辑，左侧按配置和规则类型筛选。Ctrl+F 搜索，Ctrl+N 新增，Ctrl+S 保存，Esc 返回。查询日志支持固定查看一条请求的详情，点击「定位规则」或「创建规则」可回到对应配置。网卡、全局上游和撤销接管都在顶部「网络」里。
+
+![查询详情](docs/ui/query-log.png)
+
 「新增规则」支持固定 IP 和一个或多个上游 DNS。两种规则共用列表、启停、搜索和试算。批量编辑示例中，内网子域用指定 DNS，单独覆盖的域名直接返回固定 IP。
 
 ```text
@@ -19,7 +23,7 @@ dns://10.0.0.1,dns://10.0.0.2 *.corp.test
 
 ![单条 DNS 规则](docs/ui/dns-rule.png)
 
-用 `hosts-manager --skill` 查看 [Agent CLI](docs/cli.md)，以 `--json status` 核对生效上游，以 `--show-logs` 打开日志窗口。
+用 `hosts-manager --skill` 查看 [Agent CLI](docs/cli.md)，以 `--json status` 核对生效上游，以 `--show-logs` 打开日志窗口。`--window` 只打开管理窗口，不创建第二个托盘或重复发送网络通知。窗口可修改当前配置，关闭窗口不会停止后台。
 
 ## 开始试用
 

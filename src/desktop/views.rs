@@ -12,12 +12,12 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 
-pub(super) const INK: u32 = 0x192942;
-pub(super) const MUTED: u32 = 0x52647e;
-pub(super) const SOFT: u32 = 0xf4f7fc;
-pub(super) const BORDER: u32 = 0xdde5f0;
-pub(super) const BLUE: u32 = 0x315ad8;
-const SELECTED: u32 = 0xe9f0ff;
+pub(super) const INK: u32 = 0x1b302d;
+pub(super) const MUTED: u32 = 0x526662;
+pub(super) const SOFT: u32 = 0xf5f8f7;
+pub(super) const BORDER: u32 = 0xdfe7e4;
+pub(super) const BLUE: u32 = 0x007c68;
+const SELECTED: u32 = 0xe1f4ef;
 const GREEN: u32 = 0x08755e;
 pub(super) const RED: u32 = 0xb42318;
 
@@ -95,7 +95,11 @@ impl Desktop {
         };
         let title = row()
             .flex_none()
-            .child(grow().child(heading(p.name.clone())))
+            .child(
+                grow()
+                    .child(heading(p.name.clone()))
+                    .when(m.managed, |e| e.child(hint(upstream.clone()).truncate())),
+            )
             .when(!m.managed, |e| {
                 e.child(
                     nav(cx, "view-original", "查看原文", Page::Original).icon(IconName::FileText),
@@ -108,40 +112,55 @@ impl Desktop {
                         .primary(),
                 )
             })
-            .when(m.managed && !self.offline, |e| {
-                e.when(self.selected != 0 && !active, |e| {
-                    e.child(nav(cx, "delete", "删除", Page::Delete).ghost())
-                })
-                .child(nav(cx, "edit", "批量编辑与配置", Page::Edit).icon(IconName::Settings2))
-                .when(!active, |e| {
-                    e.child(
-                        Button::new("activate")
-                            .label(if m.enabled {
-                                "切换到此配置"
-                            } else {
-                                "设为下次启用"
-                            })
-                            .primary()
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                if let Some(m) = &s.manager {
-                                    let mut c = m.config.clone();
-                                    c.active = s.selected;
-                                    s.save(c, s.selected, cx)
-                                }
-                            })),
-                    )
-                })
-            });
+            .when(
+                m.managed && !self.offline && self.page == Page::Rules,
+                |e| {
+                    e.when(self.selected != 0 && !active, |e| {
+                        e.child(nav(cx, "delete", "删除", Page::Delete).ghost())
+                    })
+                    .child(nav(cx, "edit", "批量编辑与上游", Page::Edit).icon(IconName::Settings2))
+                    .when(!active, |e| {
+                        e.child(
+                            Button::new("activate")
+                                .label(if m.enabled {
+                                    "切换到此配置"
+                                } else {
+                                    "设为下次启用"
+                                })
+                                .primary()
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    if let Some(m) = &s.manager {
+                                        let mut c = m.config.clone();
+                                        c.active = s.selected;
+                                        s.save(c, s.selected, cx)
+                                    }
+                                })),
+                        )
+                    })
+                },
+            );
         let query = self.search.read(cx).value().trim().to_lowercase();
+        let domain = crate::rules::pattern(&query);
         let filtered: Vec<_> = p
             .rules
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                query.is_empty()
-                    || r.domain.to_lowercase().contains(&query)
-                    || fields::format_target(&r.target).contains(&query)
-                    || r.comment.to_lowercase().contains(&query)
+                let category = match self.filter {
+                    RuleFilter::All => true,
+                    RuleFilter::Ip => matches!(r.target, crate::Target::Ip(_)),
+                    RuleFilter::Dns => matches!(r.target, crate::Target::Dns(_)),
+                    RuleFilter::Wildcard => r.domain.starts_with("*."),
+                    RuleFilter::Disabled => !r.enabled,
+                };
+                category
+                    && (query.is_empty()
+                        || domain
+                            .as_ref()
+                            .is_some_and(|d| navigation::matches_domain(&r.domain, d))
+                        || r.domain.contains(&query)
+                        || fields::format_target(&r.target).contains(&query)
+                        || r.comment.to_lowercase().contains(&query))
             })
             .map(|(i, _)| i)
             .collect();
@@ -156,25 +175,20 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(grow().child("域名"))
-            .child(div().w(px(194.)).child("目标地址 / DNS"))
-            .child(div().w(px(112.)).child("备注"))
+            .child(grow().child("目标地址 / DNS"))
+            .when(self.page != Page::Single, |e| {
+                e.child(div().w(px(150.)).child("备注"))
+            })
             .child(div().w(px(56.)).text_center().child(if m.managed {
                 "启用"
             } else {
                 "来源行"
-            }))
-            .when(m.managed, |e| {
-                e.child(div().w(px(52.)).text_center().child("操作"))
-            });
+            }));
         let table = col()
-            .bg(rgb(0xffffff))
-            .shadow_xs()
-            .flex_1()
             .min_h_0()
-            .border_1()
+            .flex_1()
+            .border_t_1()
             .border_color(rgb(BORDER))
-            .rounded_lg()
-            .overflow_hidden()
             .child(header)
             .when(count == 0, |e| {
                 e.child(
@@ -187,6 +201,8 @@ impl Desktop {
                         .child(Icon::new(IconName::Inbox).large())
                         .child(if !query.is_empty() {
                             "没有包含该关键词的规则"
+                        } else if self.filter != RuleFilter::All {
+                            "这个分类暂时没有规则"
                         } else if m.managed {
                             "点击「新增规则」添加第一条规则"
                         } else {
@@ -205,6 +221,7 @@ impl Desktop {
                                 .collect()
                         }),
                     )
+                    .track_scroll(&self.rule_scroll)
                     .flex_1()
                     .min_h_0(),
                 )
@@ -212,100 +229,44 @@ impl Desktop {
         col()
             .flex_1()
             .min_h_0()
-            .px_6()
-            .py_5()
-            .gap_4()
-            .child(title)
-            .when(!m.managed, |e| {
-                let stats = [
-                    ("有效映射", p.rules.len(), BLUE, IconName::CircleCheck),
-                    ("重复记录", m.report.duplicates, MUTED, IconName::Copy),
-                    (
-                        "异常记录",
-                        m.report.errors.len(),
-                        if m.report.errors.is_empty() {
-                            MUTED
-                        } else {
-                            0xa7500f
-                        },
-                        IconName::TriangleAlert,
-                    ),
-                    (
-                        "多地址域名",
-                        m.report.conflicts.len(),
-                        MUTED,
-                        IconName::Network,
-                    ),
-                ];
-                let mut strip = row()
-                    .py_3()
-                    .flex_none()
-                    .rounded_lg()
-                    .bg(rgb(0xffffff))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .shadow_xs();
-                for (i, (text, number, tone, icon)) in stats.into_iter().enumerate() {
-                    if i > 0 {
-                        strip = strip.child(div().w(px(1.)).h(px(28.)).bg(rgb(BORDER)))
-                    }
-                    strip = strip.child(
-                        row()
-                            .justify_center()
-                            .flex_1()
-                            .gap_2()
-                            .child(Icon::new(icon).small().text_color(rgb(tone)))
-                            .child(hint(text))
-                            .child(
-                                label(number.to_string())
-                                    .text_size(px(18.))
-                                    .text_color(rgb(tone)),
-                            ),
-                    );
-                }
-                e.child(strip)
-            })
-            .when(m.managed, |e| {
-                e.child(
-                    row()
-                        .text_color(rgb(MUTED))
-                        .child(Icon::new(IconName::Globe).small())
-                        .child(grow().truncate().child(upstream.clone())),
-                )
-            })
+            .min_w_0()
+            .bg(rgb(0xffffff))
             .child(
-                row()
+                col()
                     .flex_none()
-                    .child(label(if query.is_empty() {
-                        if m.managed {
-                            format!("解析规则  {count}")
-                        } else {
-                            format!("导入预览  {count}")
-                        }
-                    } else {
-                        format!("文本筛选   {count} / {}", p.rules.len())
-                    }))
-                    .when(!m.managed, |e| e.child(badge("只读", MUTED, 0xe6ecf5)))
-                    .child(grow())
+                    .gap_3()
+                    .p_4()
+                    .child(title)
+                    .when(!m.managed, |e| e.child(hint(self.summary(m)).truncate()))
                     .child(
-                        div().w(px(246.)).child(
-                            Input::new(&self.search)
-                                .prefix(Icon::new(IconName::Search).small())
-                                .cleanable(true),
-                        ),
-                    )
-                    .when(m.managed && !self.offline, |e| {
-                        e.child(
-                            Button::new("add-rule")
-                                .label("新增规则")
-                                .icon(IconName::Plus)
-                                .when(active, |b| b.primary())
-                                .on_click(cx.listener(|s, _, w, cx| s.open_single(None, w, cx))),
-                        )
-                    }),
+                        row()
+                            .child(
+                                grow().child(
+                                    Input::new(&self.search)
+                                        .prefix(Icon::new(IconName::Search).small())
+                                        .cleanable(true),
+                                ),
+                            )
+                            .child(hint(format!("{count} 条")).flex_none())
+                            .when(
+                                m.managed && !self.offline && self.page == Page::Rules,
+                                |e| {
+                                    e.child(
+                                        Button::new("add-rule")
+                                            .label("新增规则")
+                                            .icon(IconName::Plus)
+                                            .primary()
+                                            .on_click(cx.listener(|s, _, w, cx| {
+                                                s.inspect_rule(None, w, cx)
+                                            })),
+                                    )
+                                },
+                            ),
+                    ),
             )
             .when(
-                !query.is_empty()
+                query.contains('.')
+                    && domain.is_some()
                     && !query.contains(['*', '/', ',', ':'])
                     && !query.contains(char::is_whitespace)
                     && query.parse::<std::net::IpAddr>().is_err(),
@@ -314,6 +275,9 @@ impl Desktop {
                     e.child(
                         hint(text.clone())
                             .id("preview")
+                            .mx_4()
+                            .mb_2()
+                            .flex_none()
                             .text_color(rgb(BLUE))
                             .truncate()
                             .tooltip(move |w, cx| {
@@ -329,7 +293,12 @@ impl Desktop {
     fn rule_row(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let m = self.manager.as_ref()?;
         let r = m.config.profiles[self.selected].rules.get(index)?;
-        let target = fields::format_target(&r.target);
+        let target = match &r.target {
+            crate::Target::Dns(pool) => {
+                format!("DNS  {}", fields::display(pool).replace(", ", " → "))
+            }
+            crate::Target::Ip(ip) => ip.to_string(),
+        };
         let details = format!("{}\n{}\n{}", r.domain, target, r.comment);
         let cell = if m.managed {
             row().justify_center().child(
@@ -337,7 +306,7 @@ impl Desktop {
                     .accessibility_label(r.domain.clone())
                     .small()
                     .checked(r.enabled)
-                    .disabled(self.offline)
+                    .disabled(self.offline || self.page == Page::Single)
                     .on_change(cx.listener(move |s, on: &bool, _, cx| {
                         if let Some(m) = &s.manager {
                             let mut c = m.config.clone();
@@ -360,68 +329,51 @@ impl Desktop {
         Some(
             row()
                 .id(("rule-row", index))
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(details.clone()).build(window, cx)
-                })
+                .when(
+                    r.domain.len() > 23 || target.len() > 32 || r.comment.chars().count() > 10,
+                    |e| {
+                        e.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(details.clone())
+                                .build(window, cx)
+                        })
+                    },
+                )
                 .w_full()
                 .px_4()
-                .h(px(46.))
+                .h(px(38.))
                 .border_b_1()
-                .border_color(rgb(0xeff2f6))
-                .hover(|e| e.bg(rgb(SOFT)))
+                .border_color(rgb(0xeef2f0))
+                .when(self.single_index() == Some(index), |e| e.bg(rgb(SELECTED)))
+                .when(m.managed && !self.offline, |e| {
+                    e.cursor_pointer().hover(|e| e.bg(rgb(0xedf6f3))).on_click(
+                        cx.listener(move |s, _, w, cx| s.inspect_rule(Some(index), w, cx)),
+                    )
+                })
                 .when(!r.enabled, |e| e.text_color(rgb(MUTED)))
                 .child(
-                    row()
-                        .flex_1()
-                        .min_w_0()
-                        .child(if r.domain.starts_with("*.") {
-                            Icon::new(IconName::Asterisk)
-                                .small()
-                                .text_color(rgb(0x8251b5))
-                        } else {
-                            Icon::new(IconName::Globe).small().text_color(rgb(0x637fa6))
-                        })
-                        .child(
-                            grow()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(r.domain.clone()),
-                        ),
+                    grow()
+                        .truncate()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(r.domain.clone()),
                 )
                 .child(
                     mono()
-                        .w(px(194.))
+                        .flex_1()
+                        .min_w_0()
                         .truncate()
-                        .text_size(px(13.))
-                        .when(matches!(&r.target, crate::Target::Dns(_)), |e| {
+                        .text_size(px(14.))
+                        .when(matches!(r.target, crate::Target::Dns(_)), |e| {
                             e.text_color(rgb(BLUE))
                         })
                         .child(target),
                 )
+                .when(self.page != Page::Single, |e| {
+                    e.child(hint(r.comment.clone()).w(px(150.)).truncate())
+                })
                 .child(
-                    hint(if r.comment.is_empty() {
-                        "—".to_owned()
-                    } else {
-                        r.comment.clone()
-                    })
-                    .w(px(112.))
-                    .truncate(),
-                )
-                .child(cell.w(px(56.)))
-                .when(m.managed, |e| {
-                    e.child(
-                        div().w(px(52.)).child(
-                            Button::new(("edit-rule", index))
-                                .ghost()
-                                .label("编辑")
-                                .text_color(rgb(BLUE))
-                                .disabled(self.offline)
-                                .on_click(cx.listener(move |s, _, w, cx| {
-                                    s.open_single(Some(index), w, cx)
-                                })),
-                        ),
-                    )
-                }),
+                    cell.w(px(56.))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                ),
         )
     }
 
@@ -592,7 +544,7 @@ impl Desktop {
             .min_h_0()
             .w_full()
             .flex()
-            .bg(rgb(0xf6f8fc))
+            .bg(rgb(0xf6f8f7))
             .text_color(rgb(INK))
             .text_size(px(14.))
             .line_height(px(21.));
@@ -602,112 +554,229 @@ impl Desktop {
                 .justify_center()
                 .child(label(format!("{}…", self.pending)));
         };
-        root.child(self.sidebar(m, cx)).child(
-            col()
+        root.flex_col().child(self.header(m, cx)).child(
+            div()
+                .flex()
                 .flex_1()
-                .min_w_0()
-                .h_full()
-                .child(self.header(m, cx))
-                .when_some(
-                    m.issue.clone().or_else(|| self.network_notice.clone()),
-                    |e, text| {
-                        let problem = m.issue.is_some();
-                        e.child(
-                            row()
-                                .mx_6()
-                                .mt_3()
-                                .py_2()
-                                .px_3()
-                                .rounded_lg()
-                                .flex_none()
-                                .bg(rgb(if problem { 0xfff2d9 } else { 0xeaf0ff }))
-                                .text_color(rgb(if problem { 0x914000 } else { 0x2142a1 }))
-                                .child(
-                                    grow()
-                                        .id("network-notice")
-                                        .max_h(px(64.))
-                                        .overflow_y_scroll()
-                                        .child(text),
-                                )
-                                .when(!problem, |r| {
-                                    r.child(
-                                        Button::new("dismiss-notice")
-                                            .ghost()
-                                            .icon(IconName::Close)
-                                            .on_click(cx.listener(|s, _, _, cx| {
-                                                s.network_notice = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                }),
-                        )
-                    },
+                .min_h_0()
+                .when(
+                    matches!(
+                        self.page,
+                        Page::Rules
+                            | Page::Single
+                            | Page::Original
+                            | Page::Takeover
+                            | Page::Create
+                            | Page::Edit
+                            | Page::Delete
+                    ),
+                    |e| e.child(self.sidebar(m, cx)),
                 )
-                .when_some(self.error.clone(), |e, err| {
-                    e.child(
-                        row()
-                            .mx_6()
-                            .mt_4()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(rgb(0xfff1f0))
-                            .text_color(rgb(RED))
-                            .child(
-                                grow()
-                                    .id("error")
-                                    .max_h(px(100.))
-                                    .overflow_y_scroll()
-                                    .child(err),
-                            )
-                            .child(
-                                Button::new("dismiss")
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.error = None;
-                                        cx.notify()
-                                    })),
-                            ),
-                    )
-                })
-                .child(match self.page {
-                    Page::Rules => self.rules(m, cx),
-                    Page::Single => self.single_view(m, cx),
-                    Page::Logs | Page::SystemLogs => self.logs_page(m, cx),
-                    _ => self.form_page(m, cx),
-                }),
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .when(
+                            matches!(self.page, Page::Adapters | Page::Global | Page::Undo),
+                            |e| {
+                                e.child(
+                                    row()
+                                        .h(px(48.))
+                                        .flex_none()
+                                        .px_6()
+                                        .bg(rgb(0xffffff))
+                                        .border_b_1()
+                                        .border_color(rgb(BORDER))
+                                        .child(
+                                            nav(cx, "net-adapters", "网卡接管", Page::Adapters)
+                                                .when(self.page == Page::Adapters, |b| b.primary()),
+                                        )
+                                        .child(
+                                            nav(cx, "net-global", "全局上游", Page::Global)
+                                                .when(self.page == Page::Global, |b| b.primary()),
+                                        )
+                                        .child(grow())
+                                        .when(m.managed, |r| {
+                                            r.child(
+                                                nav(cx, "net-undo", "撤销接管", Page::Undo)
+                                                    .ghost()
+                                                    .text_color(rgb(RED)),
+                                            )
+                                        }),
+                                )
+                            },
+                        )
+                        .when_some(
+                            m.issue.clone().or_else(|| self.network_notice.clone()),
+                            |e, text| {
+                                let problem = m.issue.is_some();
+                                e.child(
+                                    row()
+                                        .mx_6()
+                                        .mt_3()
+                                        .py_2()
+                                        .px_3()
+                                        .rounded_lg()
+                                        .flex_none()
+                                        .bg(rgb(if problem { 0xfff2d9 } else { SELECTED }))
+                                        .text_color(rgb(if problem { 0x914000 } else { GREEN }))
+                                        .child(
+                                            grow()
+                                                .id("network-notice")
+                                                .max_h(px(64.))
+                                                .overflow_y_scroll()
+                                                .child(text),
+                                        )
+                                        .when(!problem, |r| {
+                                            r.child(
+                                                Button::new("dismiss-notice")
+                                                    .ghost()
+                                                    .icon(IconName::Close)
+                                                    .on_click(cx.listener(|s, _, _, cx| {
+                                                        s.network_notice = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            },
+                        )
+                        .when_some(
+                            self.error.clone().filter(|_| self.page != Page::Single),
+                            |e, err| {
+                                e.child(
+                                    row()
+                                        .mx_6()
+                                        .mt_4()
+                                        .p_3()
+                                        .rounded_lg()
+                                        .bg(rgb(0xfff1f0))
+                                        .text_color(rgb(RED))
+                                        .child(
+                                            grow()
+                                                .id("error")
+                                                .max_h(px(100.))
+                                                .overflow_y_scroll()
+                                                .child(err),
+                                        )
+                                        .child(
+                                            Button::new("dismiss")
+                                                .ghost()
+                                                .icon(IconName::Close)
+                                                .on_click(cx.listener(|s, _, _, cx| {
+                                                    s.error = None;
+                                                    cx.notify()
+                                                })),
+                                        ),
+                                )
+                            },
+                        )
+                        .child(match self.page {
+                            Page::Rules => self.rules(m, cx),
+                            Page::Single => div()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .child(self.rules(m, cx))
+                                .child(self.single_view(m, cx)),
+                            Page::Logs | Page::SystemLogs => self.logs_page(m, cx),
+                            _ => self.form_page(m, cx),
+                        }),
+                ),
         )
     }
 }
 
 impl Render for Desktop {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = self
             .manager
             .as_ref()
             .map(|manager| live::Status::new(manager, self.offline));
         let status = status.as_ref().or(self.pending_status.as_ref());
         let frame = col().size_full().bg(rgb(0xffffff)).text_color(rgb(INK));
-        // GPUI dispatches native non-client hit tests for drag and caption
-        // buttons. Keeping the resizable window style preserves edge resizing.
-        let view = cx.weak_entity();
-        let frame = frame.when(cfg!(windows), |frame| {
-            frame.border_1().border_color(rgb(BORDER)).child(
-                gpui_kit::component::TitleBar::new()
-                    .on_close_window(move |_, window, cx| {
-                        if view
-                            .upgrade()
-                            .is_some_and(|v| v.update(cx, |s, cx| s.can_close(window, cx)))
-                        {
-                            window.remove_window()
-                        }
-                    })
-                    .bg(rgb(SOFT))
-                    .child(hint("Hosts Manager")),
-            )
-        });
+        #[cfg(windows)]
+        let frame = frame
+            .border_1()
+            .border_color(rgb(BORDER))
+            .child(caption(_window, self.manager.as_ref()));
         frame
             .child(self.workspace(cx))
             .when_some(status, |frame, st| frame.child(st.footer()))
     }
+}
+
+#[cfg(windows)]
+fn caption(window: &Window, manager: Option<&Manager>) -> Div {
+    let title = match manager {
+        Some(m) if m.managed => format!(
+            "{}   ·   {}",
+            if m.enabled {
+                "当前配置"
+            } else {
+                "待启用配置"
+            },
+            m.config.profiles[m.config.active].name
+        ),
+        Some(_) => "系统 Hosts 导入预览".to_owned(),
+        None => "Hosts Manager".to_owned(),
+    };
+    // Keep Windows non-client hit testing, including snap layouts and native close.
+    let button = |id: &'static str, area, icon: Div| {
+        div()
+            .id(id)
+            .window_control_area(area)
+            .w(px(46.))
+            .h_full()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .items_center()
+            .hover(|e| e.bg(rgb(if id == "close" { 0xffd8d5 } else { 0xe0e8e6 })))
+            .child(icon)
+    };
+    let square = || div().size(px(11.)).border_1().border_color(rgb(INK));
+    let zoom = if window.is_maximized() {
+        div()
+            .relative()
+            .size(px(13.))
+            .child(square().absolute().right_0().top_0())
+            .child(square().absolute().left_0().bottom_0().bg(rgb(SOFT)))
+    } else {
+        square()
+    };
+    row()
+        .gap_0()
+        .h(px(34.))
+        .w_full()
+        .flex_none()
+        .bg(rgb(SOFT))
+        .child(
+            row()
+                .id("drag-title")
+                .window_control_area(WindowControlArea::Drag)
+                .flex_1()
+                .h_full()
+                .pl_4()
+                .min_w_0()
+                .child(hint(title).truncate()),
+        )
+        .child(button(
+            "minimize",
+            WindowControlArea::Min,
+            div().w(px(12.)).h(px(1.5)).bg(rgb(INK)),
+        ))
+        .child(button("maximize", WindowControlArea::Max, zoom))
+        .child(button(
+            "close",
+            WindowControlArea::Close,
+            div()
+                .relative()
+                .bottom(px(2.))
+                .font_family("Segoe UI")
+                .text_size(px(24.))
+                .line_height(px(28.))
+                .child("×"),
+        ))
 }

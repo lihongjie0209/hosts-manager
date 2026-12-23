@@ -51,7 +51,7 @@ impl Desktop {
                     .child(m.network.clone()),
             )
             .when_some(m.proxy.filter(|_| m.policy==Policy::Smart && !blocked), |e,proxy| {
-                e.child(col().gap_1().p_3().rounded_lg().bg(rgb(0xeaf0ff))
+                e.child(col().gap_1().p_3().rounded_lg().bg(rgb(0xe1f4ef))
                     .child(label("发现 Mihomo Fake-IP，将同时接管它的网卡").text_color(rgb(BLUE)))
                     .child(hint(format!("全局和「系统 Hosts」默认使用 {proxy}，可手动更改。Mihomo 退出后，自动上游将切回物理网卡 DNS。"))))
             })
@@ -122,7 +122,7 @@ impl Desktop {
             .filter(|a| a.reason.is_none() && self.selection.selected(a))
             .count();
         let info = if m.enabled {
-            "本地 DNS 正在运行。请先返回并关闭全局开关，再修改网卡选择。"
+            "本地 DNS 正在运行。请先关闭右上角的全局开关，再修改网卡选择。"
         } else if m.managed {
             "此设置对所有配置生效。保存后将在下次开启时应用。"
         } else {
@@ -135,8 +135,8 @@ impl Desktop {
                 div()
                     .p_3()
                     .rounded_lg()
-                    .bg(rgb(0xf0f6ff))
-                    .text_color(rgb(0x1849a9))
+                    .bg(rgb(0xecf7f3))
+                    .text_color(rgb(0x006451))
                     .child(info),
             )
             .child(mode)
@@ -218,7 +218,7 @@ impl Desktop {
                 .border_1()
                 .border_color(rgb(BORDER))
                 .when(selected && reason.is_none(), |e| {
-                    e.bg(rgb(0xf4f8ff)).border_color(rgb(0xcbdcff))
+                    e.bg(rgb(0xf1faf7)).border_color(rgb(0xa9d9ca))
                 })
                 .child(
                     Checkbox::new(("adapter", i))

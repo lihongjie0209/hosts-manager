@@ -9,10 +9,53 @@ use gpui_kit::component::{
 enum Destination {
     Page(Page),
     Profile(usize),
+    Filter(RuleFilter),
+    Single(Option<usize>),
     Close,
 }
 
 impl Desktop {
+    pub(super) fn filter_by(&mut self, kind: RuleFilter, w: &mut Window, cx: &mut Context<Self>) {
+        self.leave(Destination::Filter(kind), w, cx)
+    }
+    pub(super) fn inspect_rule(
+        &mut self,
+        index: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index.is_some() && self.single_index() == index {
+            return;
+        }
+        self.leave(Destination::Single(index), w, cx)
+    }
+    pub(super) fn open_query_rule(
+        &mut self,
+        log: &QueryLog,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(m) = self.manager.as_ref().filter(|m| m.managed && !self.offline) else {
+            return;
+        };
+        let Some(index) = m.config.profiles.iter().position(|p| p.name == log.profile) else {
+            return self.report_error("日志对应的配置已删除或更名。".into(), cx);
+        };
+        let Some(domain) = crate::rules::pattern(&log.domain) else {
+            return self.report_error("该查询名称无法用作 Hosts 规则。".into(), cx);
+        };
+        let p = &m.config.profiles[index];
+        let found = matching_rule(p, &domain);
+        let query = found.map_or_else(|| domain.clone(), |i| p.rules[i].domain.clone());
+        self.selected = index;
+        self.filter = RuleFilter::All;
+        self.rule_scroll = Default::default();
+        self.search.update(cx, |f, cx| f.set_value(query, w, cx));
+        self.open_single(found, w, cx);
+        if found.is_none() {
+            self.prefill_domain(domain, w, cx)
+        }
+    }
     pub(super) fn dirty(&self, cx: &App) -> bool {
         let Some(m) = self.manager.as_ref() else {
             return false;
@@ -119,7 +162,15 @@ impl Desktop {
         let page = match to {
             Destination::Close => return w.remove_window(),
             Destination::Page(p) => p,
+            Destination::Single(index) => return self.open_single(index, w, cx),
+            Destination::Filter(kind) => {
+                self.filter = kind;
+                self.rule_scroll = Default::default();
+                Page::Rules
+            }
             Destination::Profile(index) => {
+                self.filter = RuleFilter::All;
+                self.rule_scroll = Default::default();
                 if self
                     .manager
                     .as_ref()
@@ -133,5 +184,44 @@ impl Desktop {
             }
         };
         self.open(page, w, cx)
+    }
+}
+
+pub(super) fn matches_domain(pattern: &str, domain: &str) -> bool {
+    pattern == domain
+        || pattern
+            .strip_prefix('*')
+            .is_some_and(|suffix| domain.len() > suffix.len() && domain.ends_with(suffix))
+}
+
+fn matching_rule(profile: &Profile, domain: &str) -> Option<usize> {
+    profile
+        .rules
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.enabled && matches_domain(&r.domain, domain))
+        .max_by_key(|(i, r)| (r.domain == domain, r.domain.len(), std::cmp::Reverse(*i)))
+        .map(|(i, _)| i)
+        .or_else(|| profile.rules.iter().position(|r| r.domain == domain))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Profile, fields, matching_rule};
+
+    #[test]
+    fn query_opens_current_exact_then_longest_suffix_without_matching_apex() {
+        let mut p=Profile { name:"dev".into(),upstreams:vec![],rules:fields::edit_rules(
+            "192.0.2.1 *.example.test\ndns://192.0.2.53 *.dev.example.test\n192.0.2.2 api.dev.example.test"
+        ).unwrap()};
+        assert_eq!(matching_rule(&p, "example.test"), None);
+        assert_eq!(matching_rule(&p, "dev.example.test"), Some(0));
+        assert_eq!(matching_rule(&p, "api.dev.example.test"), Some(2));
+        p.rules[2].enabled = false;
+        assert_eq!(matching_rule(&p, "api.dev.example.test"), Some(1));
+        p.rules[1].enabled = false;
+        p.rules[0].enabled = false;
+        assert_eq!(matching_rule(&p, "api.dev.example.test"), Some(2));
+        assert_eq!(matching_rule(&p, "other.dev.example.test"), None);
     }
 }
