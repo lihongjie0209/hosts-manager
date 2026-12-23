@@ -88,11 +88,15 @@ struct Desktop {
     search: Entity<InputState>,
     error: Option<String>,
     pending: &'static str,
+    generation: u64,
+    stale_form: bool,
+    offline: bool,
 }
 
 impl Desktop {
     fn new(manager: Manager, w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索域名、IP 或备注"));
+        Self::watch_service(cx);
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索规则或试算域名"));
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify()
@@ -109,7 +113,65 @@ impl Desktop {
             search,
             error: None,
             pending: "",
+            generation: 0,
+            stale_form: false,
+            offline: false,
         }
+    }
+
+    fn watch_service(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(5))
+                    .await;
+                let Ok(snapshot) =
+                    this.update(cx, |s, _| s.manager.clone().map(|m| (s.generation, m)))
+                else {
+                    break;
+                };
+                let Some((generation, mut manager)) = snapshot else {
+                    continue;
+                };
+                let (refreshed, result) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let result = manager.refresh();
+                        (manager, result)
+                    })
+                    .await;
+                if this
+                    .update(cx, move |s, cx| {
+                        // A newer user operation owns the state if generations differ.
+                        if s.generation != generation {
+                            return;
+                        }
+                        let offline = result.is_err();
+                        if offline != s.offline {
+                            s.offline = offline;
+                            cx.notify();
+                        }
+                        if !matches!(result, Ok(true)) {
+                            return;
+                        }
+                        // A changed revision invalidates pending confirmations. Keep
+                        // form text selectable so a user can copy it before reloading.
+                        if matches!(s.page, Page::Edit | Page::Create | Page::Global) {
+                            s.stale_form = true;
+                        } else {
+                            s.page = Page::Rules;
+                        }
+                        s.selected = refreshed.config.active;
+                        s.manager = Some(refreshed);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn open(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -156,6 +218,7 @@ impl Desktop {
                     .default_value(text)
             });
         }
+        self.stale_form = false;
         self.page = page;
         self.error = None;
         cx.notify();
@@ -171,6 +234,7 @@ impl Desktop {
         let Some(mut manager) = self.manager.take() else {
             return;
         };
+        self.generation += 1;
         self.pending = label;
         self.error = None;
         cx.notify();
@@ -184,6 +248,7 @@ impl Desktop {
                 match result {
                     Ok(()) => {
                         view.selected = selected.min(manager.config.profiles.len() - 1);
+                        view.offline = false;
                         view.page = Page::Rules;
                     }
                     Err(err) => view.error = Some(format!("{err:#}")),
@@ -238,6 +303,9 @@ impl Desktop {
         let Some(m) = self.manager.as_ref() else {
             return;
         };
+        if self.stale_form {
+            return;
+        }
         match self.page {
             Page::Takeover => self.apply("正在备份并启用本地 DNS", 0, cx, Manager::takeover),
             Page::Undo => self.apply("正在恢复系统配置", 0, cx, Manager::undo),
