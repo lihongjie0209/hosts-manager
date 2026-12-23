@@ -167,12 +167,6 @@ impl Desktop {
                         .ghost()
                         .disabled(locked),
                 )
-                .child(
-                    nav(cx, "undo", "撤销接管", Page::Undo)
-                        .icon(IconName::Undo)
-                        .ghost()
-                        .disabled(locked),
-                )
             })
             .child(
                 nav(cx, "adapters", "网卡接管", Page::Adapters)
@@ -180,6 +174,14 @@ impl Desktop {
                     .ghost()
                     .disabled(locked),
             )
+            .when(m.managed, |e| {
+                e.child(
+                    nav(cx, "undo", "撤销接管", Page::Undo)
+                        .icon(IconName::Undo)
+                        .ghost()
+                        .disabled(locked),
+                )
+            })
             .when(!m.managed, |e| {
                 e.child(
                     nav(cx, "original", "查看原始文件", Page::Original)

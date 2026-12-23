@@ -18,7 +18,7 @@ Windows 和 macOS 的网卡 DNS 设置可能跨重启保留。如果本地 DNS �
 
 ## 程序无法运行时
 
-确认后台已退出，保留以下日志。它包含原始 hosts、内部域名、Profile 和网卡快照，避免公开上传。只读查看 `snapshot.link`，不要修改日志。若缺失、为空或网卡身份不匹配，请先向网络管理员确认原配置。勿将 `snapshot.upstreams` 直接作为静态地址填入，它可能包含 DHCP 租约提供的临时服务器。
+确认后台已退出，保留以下日志。它包含原始 hosts、内部域名、Profile 和网卡快照，避免公开上传。首张网卡在 `snapshot.link`，其余网卡依次位于 `snapshot.additional`。只检查这一序列中前 `snapshot.attempted` 张可能已变更的网卡，旧版单网卡日志无此字段时仅检查第一张。请勿修改日志。若缺失、为空或网卡身份不匹配，请先向网络管理员确认原配置。勿将 `snapshot.upstreams` 直接作为静态地址填入，它可能包含 DHCP 租约提供的临时服务器。
 
 | 系统 | 恢复日志 |
 |---|---|
@@ -34,8 +34,8 @@ Windows 和 macOS 的网卡 DNS 设置可能跨重启保留。如果本地 DNS �
 
 ```powershell
 $path = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts-manager\journal.json'
-$link = (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json).snapshot.link
-$link | ConvertTo-Json -Depth 5
+$snapshot = (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json).snapshot
+$snapshot | ConvertTo-Json -Depth 7
 Get-NetAdapter | Select-Object Name, InterfaceGuid, ifIndex
 Get-DnsClientServerAddress | Select-Object InterfaceIndex, AddressFamily, ServerAddresses
 ```
@@ -49,7 +49,7 @@ Get-DnsClientServerAddress | Select-Object InterfaceIndex, AddressFamily, Server
 
 ### macOS
 
-用 `sudo plutil -extract snapshot.link json -o - /private/var/db/hosts-manager/journal.json` 读取快照。用 `networksetup -listnetworkserviceorder` 同时匹配 `service` 和 `device`，再在“系统设置 → 网络 → 对应服务 → 详细信息 → DNS”检查当前服务器。
+用 `sudo plutil -extract snapshot json -o - /private/var/db/hosts-manager/journal.json` 读取快照。用 `networksetup -listnetworkserviceorder` 同时匹配 `service` 和 `device`，再在“系统设置 → 网络 → 对应服务 → 详细信息 → DNS”检查当前服务器。
 
 - `manual` 为空时，删除程序写入的两个回环地址，重新使用网络自动分配的 DNS。
 - `manual` 非空时，按原顺序恢复列表。

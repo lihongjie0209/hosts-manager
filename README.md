@@ -30,24 +30,43 @@ Windows 解压后双击 `sandbox.cmd`。Linux 预览包解压后运行 `./sandbo
 4. 在全局上游页或 status 输出中查看端口。例如 `dig @127.0.0.1 -p 端口 api.lab.test A`，也可追加 `+tcp`。试算只检查规则，dig 直接验证 DNS 服务。
 5. 暂停会恢复网卡 DNS 并保留 hosts 基线。撤销接管恢复接管前原文，编辑后的配置随日志存入状态目录的 archive 文件。再次接管从当前文件重新导入。如需复用先导出 JSON，重新接管后再导入。
 
+## 全局网卡接管
+
+左侧「网卡接管」在首次接管前就可使用，也可以先暂停全局开关再修改。保存只更新选择，下次开启时应用。已开启时设置页只读。所有 Profile 共用同一份选择，切换或导入 Profile 不会改动网卡范围。
+
+- **智能选择（默认）** 在刷新列表及每次启用时识别有 IPv4 或 IPv6 默认路由的活动物理网卡。自动排除虚拟接口和无法可靠恢复的网卡。没有符合条件的网卡时禁止启用。
+- **手动选择** 可以指定一张或多张可用网卡。刷新后保留原有勾选。已选网卡掉线或变为不可用时，需重新核对列表，程序不会自行扩大接管范围。沙箱提供模拟以太网、Wi-Fi、虚拟以太网和不可选的 VPN。
+- 每张目标网卡单独备份。部分写入失败时，程序按相反顺序尝试恢复所有已经开始修改的网卡。自动上游按目标网卡枚举顺序合并去重，未选中网卡的 DNS 不进入该列表。手动指定全局或 Profile 上游仍然优先。
+- 未选网卡保留原 DNS，部分查询可能绕过本地规则。程序不在运行中自动改写新接入的网卡。切换网络时请暂停、刷新并重新开启。升级前请先用原版本 shutdown，避免旧后台与新版界面不兼容。
+
+以下示例使用沙箱。真实网卡的 ID 见 status 输出中的 adapters。targets 表示已启用的范围或下一次启用的预计范围。
+
+```sh
+./hosts-manager --sandbox ./demo status
+./hosts-manager --sandbox ./demo adapters manual wifi virtual
+./hosts-manager --sandbox ./demo adapters smart
+```
+
 ## 真实模式与兼容范围
 
 不带参数启动桌面端。第一次接管需要授权。Linux 使用 pkexec，macOS 使用 osascript，Windows 使用 UAC。仅从可信且不会被其他用户替换的位置运行。勿以管理员权限启动整个 GUI。只读查看可用 `status`。已有接管记录而服务离线时，打开应用可能要求授权以恢复 DNS。
 
 | 平台 | 实现与范围 |
 | --- | --- |
-| Windows x64 | PowerShell NetTCPIP 和 DnsClient，单一默认物理网卡。多个默认路由、其他活动 DNS 网卡或 NRPT 策略会阻止接管。WSL 内的 Linux 程序管理不了 Windows 网卡，请在 Windows 运行 exe |
-| Linux x64 | X11 或 XWayland、Vulkan、中文字体、NetworkManager 和 polkit，支持单一以太网或 Wi-Fi 连接。使用临时 DNS 设置，重连后需检查并重新启用 |
-| macOS ARM64 | networksetup、scutil 和 route，要求唯一网络服务、IPv4 默认路由。当前仅交叉检查 Rust 代码，尚未在 Mac 构建运行或签名公证 |
+| Windows x64 | PowerShell NetTCPIP 和 DnsClient，按网卡 GUID 接管，支持多条默认路由，可手选具备可恢复配置的虚拟网卡。NRPT 策略仍会阻止接管。WSL 内的 Linux 程序管理不了 Windows 网卡，请在 Windows 运行 exe |
+| Linux x64 | X11 或 XWayland、Vulkan、中文字体、NetworkManager 和 polkit，按活动连接 UUID 选择物理以太网或 Wi-Fi。使用临时 DNS 设置，重连后需检查并重新启用 |
+| macOS ARM64 | networksetup、scutil 和 netstat，按设备识别网络服务，支持手选可恢复的桥接、VLAN 或聚合接口。分域解析或未知隧道 DNS 会阻止接管。当前仅交叉检查 Rust 代码，尚未在 Mac 构建运行或签名公证 |
 
 真实启用要求本机 127.0.0.1 和 ::1 的 UDP/TCP 53 均可用，上游能回答根域 NS 查询。网卡切换后验证系统解析器能解析随机测试名。切换配置时热更新并尽力刷新系统缓存，应用自己的缓存、DoH 或容器独立解析可能绕过本服务。开关不会自动跟踪所有网络变化。切换网络或连接 VPN 前先暂停。
 
-后台和守护进程独立于桌面窗口。当前版本由同一个按需提权的后台进程处理 DNS 与系统操作，尚未拆成低权限 DNS 和最小特权助手。控制通道仅监听本机，使用随机凭证和消息认证，首次回连依赖本机环境，尚未完成系统级对端身份与权限审计。状态文件包含域名和原文，避免共享。Unix 保留普通属主、组和权限，未验证特殊 ACL、扩展属性和安全标签。仅支持 2 MiB 以内 UTF-8 常规 hosts 文件。遇到外部修改不会强制覆盖。无托盘、安装器、开机自启、自动恢复原有启用状态或完整的多网卡支持。
+后台和守护进程独立于桌面窗口。当前版本由同一个按需提权的后台进程处理 DNS 与系统操作，尚未拆成低权限 DNS 和最小特权助手。控制通道仅监听本机，使用随机凭证和消息认证，首次回连依赖本机环境，尚未完成系统级对端身份与权限审计。状态文件包含域名和原文，避免共享。Unix 保留普通属主、组和权限，未验证特殊 ACL、扩展属性和安全标签。仅支持 2 MiB 以内 UTF-8 常规 hosts 文件。遇到外部修改不会强制覆盖。无托盘、安装器、开机自启、自动恢复原有启用状态或运行中自动切换网卡的功能。
 
 ## CLI 和开发
 
 ```sh
 hosts-manager [--sandbox DIR] status
+hosts-manager [--sandbox DIR] adapters smart
+hosts-manager [--sandbox DIR] adapters manual ID [ID ...]
 hosts-manager [--sandbox DIR] takeover --confirm
 hosts-manager [--sandbox DIR] disable
 hosts-manager [--sandbox DIR] enable

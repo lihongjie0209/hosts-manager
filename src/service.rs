@@ -4,7 +4,8 @@ use crate::{
     Config, Profile,
     dns::Server,
     files::{Paths, atomic_write},
-    platform, rules,
+    platform::{self, Network, Policy},
+    rules,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -20,10 +21,12 @@ pub enum Action {
     Takeover {
         original: String,
         baseline: String,
-        network: String,
+        network: Network,
     },
     Enable(bool),
     Save(Config),
+    SetPolicy(Policy),
+    ReloadAdapters,
     Undo,
     Shutdown,
 }
@@ -39,7 +42,7 @@ pub struct View {
     pub config: Config,
     pub original: String,
     pub baseline: String,
-    pub network: String,
+    pub network: Network,
     pub enabled: bool,
     pub managed: bool,
     pub listeners: Vec<SocketAddr>,
@@ -63,34 +66,13 @@ pub fn import(original: &str, baseline: &str) -> rules::Report {
     report
 }
 
-fn describe(snapshot: &platform::Snapshot) -> String {
-    format!(
-        "{} · {}",
-        snapshot.description(),
-        snapshot
-            .upstreams
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-}
-
-const SIMULATED: &str = "沙箱 · 本机随机高端口 · 无默认上游";
-pub fn preview(paths: &Paths) -> Result<View> {
+pub fn preview(paths: &Paths, network: Network) -> Result<View> {
     let original = paths.read()?;
     let baseline = paths.baseline()?;
     let profile = Profile {
         name: "系统 Hosts".into(),
         rules: import(&original, &baseline).rules,
         upstreams: vec![],
-    };
-    let network = if paths.sandbox {
-        SIMULATED.into()
-    } else {
-        platform::capture()
-            .map(|s| describe(&s))
-            .unwrap_or_else(|e| format!("暂不可接管 · {e:#}"))
     };
     Ok(View {
         revision: 0,
@@ -122,6 +104,8 @@ struct Journal {
     baseline: String,
     config: Config,
     snapshot: Option<platform::Snapshot>,
+    #[serde(default)]
+    network: Network,
     phase: Phase,
 }
 impl Journal {
@@ -184,6 +168,11 @@ impl Service {
             server: None,
             _lock: lock,
         };
+        if let Some(s) = service.state.as_mut()
+            && s.phase == Phase::Paused
+        {
+            s.network = platform::inspect(service.paths.sandbox, s.network.policy.clone()).0;
+        }
         service.recover()?;
         Ok(service)
     }
@@ -202,15 +191,14 @@ impl Service {
     }
     fn view(&self) -> Result<View> {
         let Some(s) = &self.state else {
-            return preview(&self.paths);
+            return preview(
+                &self.paths,
+                platform::inspect(self.paths.sandbox, Policy::Smart).0,
+            );
         };
-        let mut network = match &s.snapshot {
-            Some(v) => describe(v),
-            None if self.paths.sandbox => SIMULATED.into(),
-            None => "启用时读取当前网卡 DNS".into(),
-        };
+        let mut network = s.network.clone();
         if self.paths.read().ok().as_ref() != Some(&s.baseline) {
-            network.push_str(" · hosts 已被外部修改")
+            network.summary.push_str(" · hosts 已被外部修改")
         }
         Ok(View {
             revision: s.revision,
@@ -254,6 +242,7 @@ impl Service {
             }
             Phase::Active => {
                 s.phase = Phase::Paused;
+                s.network = platform::inspect(self.paths.sandbox, s.network.policy.clone()).0;
                 self.commit(s)?;
             }
             Phase::Paused => return Ok(()),
@@ -270,6 +259,7 @@ impl Service {
                 config: v.config.clone(),
                 phase: Phase::Migrating,
                 snapshot: None,
+                network: v.network.clone(),
             }
         } else {
             let mut s = self.state.clone().context("请先接管系统 Hosts")?;
@@ -287,14 +277,21 @@ impl Service {
             "hosts 内容已变化，请重新检查"
         );
         rules::validate(&state.config)?;
+        let (network, snapshot) =
+            platform::inspect(self.paths.sandbox, state.network.policy.clone());
+        network.check()?;
+        if first.is_some() {
+            ensure!(
+                state.network.targets == network.targets
+                    && state.network.summary == network.summary,
+                "网卡或上游已变更，请刷新网卡列表后确认"
+            );
+        }
+        state.network = network;
+        state.snapshot = snapshot;
         let addresses = if self.paths.sandbox {
             vec!["127.0.0.1:0".parse()?]
         } else {
-            let snapshot = platform::capture()?;
-            if let Some(v) = &first {
-                ensure!(describe(&snapshot) == v.network, "网卡已变更，请重新预览")
-            }
-            state.snapshot = Some(snapshot);
             vec!["127.0.0.1:53".parse()?, "[::1]:53".parse()?]
         };
         let (mut profile, pool) = state.routing();
@@ -316,8 +313,16 @@ impl Service {
         self.commit(state.clone())?;
         self.server = Some(server);
         let change = (|| -> Result<()> {
-            if let Some(s) = &state.snapshot {
-                platform::apply(s)?;
+            let total = state
+                .snapshot
+                .as_ref()
+                .map_or(0, platform::Snapshot::len_total);
+            for n in 1..=total {
+                // Commit before each write. Recovery skips untouched interfaces
+                // but includes the current one even if only IPv4 was changed.
+                state.snapshot.as_mut().unwrap().mark_attempt(n);
+                self.commit(state.clone())?;
+                state.snapshot.as_ref().unwrap().apply_next()?;
             }
             if first.is_some() {
                 self.paths.replace(&state.original, &state.baseline)?;
@@ -389,11 +394,9 @@ impl Service {
                 network,
             } => {
                 ensure!(self.state.is_none(), "已接管");
-                let view = preview(&self.paths)?;
+                let view = preview(&self.paths, network)?;
                 ensure!(
-                    view.original == original
-                        && view.baseline == baseline
-                        && view.network == network,
+                    view.original == original && view.baseline == baseline,
                     "系统配置已变更，请重新打开后确认"
                 );
                 self.enable(Some(view))?;
@@ -405,6 +408,22 @@ impl Service {
                 if !on {
                     self.recover()?
                 }
+            }
+            Action::ReloadAdapters => {
+                let s = self.state.as_mut().context("尚未接管")?;
+                ensure!(s.phase == Phase::Paused, "请先暂停接管");
+                s.network = platform::inspect(self.paths.sandbox, s.network.policy.clone()).0;
+            }
+            Action::SetPolicy(policy) => {
+                let mut s = self.state.clone().context("尚未接管")?;
+                ensure!(
+                    s.phase == Phase::Paused && self.server.is_none(),
+                    "请先暂停，再更改网卡接管策略"
+                );
+                let (network, _) = platform::inspect(self.paths.sandbox, policy);
+                network.validate_preference()?;
+                s.network = network;
+                self.commit(s)?;
             }
             Action::Save(config) => self.save(config)?,
             Action::Undo => {
@@ -480,6 +499,50 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn stale_selection_is_rejected_before_migration() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = Paths::new(Some(tmp.path()))?;
+        let mut s = Service::open(p.clone())?;
+        let mut v = s.view()?;
+        v.network.targets.pop();
+        let original = v.original.clone();
+        assert!(s.enable(Some(v)).is_err());
+        assert_eq!(p.read()?, original);
+        assert!(!p.dir.join("journal.json").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn service_enforces_paused_policy_edits_and_reloads_saved_ids() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let p = Paths::new(Some(tmp.path()))?;
+        let mut s = Service::open(p.clone())?;
+        s.enable(Some(s.view()?))?;
+        let policy = Policy::Manual(vec!["virtual".into()]);
+        let change = |revision| Request {
+            revision,
+            action: Action::SetPolicy(policy.clone()),
+        };
+        assert!(s.dispatch(change(s.view()?.revision)).is_err());
+        s.recover()?;
+        let paused = s.view()?;
+        assert!(
+            s.dispatch(Request {
+                revision: paused.revision,
+                action: Action::SetPolicy(Policy::Manual(vec!["vpn".into()]))
+            })
+            .is_err()
+        );
+        s.dispatch(change(paused.revision))?;
+        drop(s);
+        let v = Service::open(p)?.view()?;
+        assert_eq!(v.network.policy, policy);
+        assert_eq!(v.network.targets, ["virtual"]);
+        assert!(!v.enabled);
+        Ok(())
+    }
+
+    #[test]
     fn unfinished_journal_rolls_back_and_single_instance_lock_works() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let p = Paths::new(Some(tmp.path()))?;
@@ -492,6 +555,7 @@ mod tests {
             baseline: v.baseline.clone(),
             config: v.config,
             snapshot: None,
+            network: v.network.clone(),
             phase: Phase::Migrating,
         })?;
         p.replace(&v.original, &v.baseline)?;

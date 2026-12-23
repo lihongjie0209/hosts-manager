@@ -88,3 +88,51 @@ fn migrate_switch_pause_undo() {
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
     cli(dir, &["shutdown"], true);
 }
+
+#[test]
+fn adapter_policy_is_global_and_never_changes_in_a_profile_switch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let initial = run(dir, &["status"]);
+    assert_eq!(initial["policy"], "smart");
+    assert_eq!(initial["targets"], json!(["ethernet", "wifi"]));
+    let original = fs::read(dir.join("hosts")).unwrap();
+    for bad in [
+        vec![],
+        vec!["unknown"],
+        vec!["vpn"],
+        vec!["wifi", "wifi"],
+        vec!["wifi", "missing"],
+    ] {
+        let mut args = vec!["adapters", "manual"];
+        args.extend(bad);
+        cli(dir, &args, false);
+    }
+    assert_eq!(run(dir, &["status"])["policy"], "smart");
+    let manual = run(dir, &["adapters", "manual", "wifi", "virtual"]);
+    assert_eq!(manual["managed"], false);
+    assert_eq!(manual["targets"], json!(["wifi", "virtual"]));
+    assert_eq!(fs::read(dir.join("hosts")).unwrap(), original);
+    let on = run(dir, &["takeover", "--confirm"]);
+    assert_eq!(on["targets"], manual["targets"]);
+    cli(dir, &["adapters", "smart"], false);
+    let mut cfg = run(dir, &["export"]);
+    let mut other = cfg["profiles"][0].clone();
+    other["name"] = json!("另一环境");
+    cfg["profiles"].as_array_mut().unwrap().push(other);
+    cfg["active"] = json!(1);
+    let file = dir.join("profiles.json");
+    fs::write(&file, cfg.to_string()).unwrap();
+    let switched = run(dir, &["import", file.to_str().unwrap()]);
+    assert_eq!(switched["targets"], manual["targets"]);
+    assert_eq!(switched["listeners"], on["listeners"]);
+    run(dir, &["disable"]);
+    let changed = run(dir, &["adapters", "manual", "ethernet"]);
+    assert_eq!(changed["enabled"], false);
+    assert_eq!(run(dir, &["enable"])["targets"], json!(["ethernet"]));
+    run(dir, &["disable"]);
+    run(dir, &["adapters", "smart"]);
+    assert_eq!(run(dir, &["enable"])["targets"], initial["targets"]);
+    run(dir, &["undo", "--confirm"]);
+    cli(dir, &["shutdown"], true);
+}
