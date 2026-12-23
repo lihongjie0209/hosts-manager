@@ -1,3 +1,4 @@
+mod activity;
 mod network;
 use super::*;
 use gpui_kit::{
@@ -128,8 +129,8 @@ impl Desktop {
             .border_r_1()
             .border_color(rgb(BORDER))
             .px_3()
-            .pb_4()
-            .gap_3()
+            .pb_3()
+            .gap_2()
             .child(
                 row()
                     .h(px(64.))
@@ -168,12 +169,6 @@ impl Desktop {
                         .disabled(locked),
                 )
             })
-            .child(
-                nav(cx, "adapters", "网卡接管", Page::Adapters)
-                    .icon(IconName::Network)
-                    .ghost()
-                    .disabled(locked),
-            )
             .when(m.managed, |e| {
                 e.child(
                     nav(cx, "undo", "撤销接管", Page::Undo)
@@ -189,6 +184,25 @@ impl Desktop {
                         .disabled(locked),
                 )
             })
+            .child(div().h(px(1.)).bg(rgb(BORDER)))
+            .child(
+                nav(cx, "adapters", "网卡接管", Page::Adapters)
+                    .icon(IconName::Network)
+                    .ghost()
+                    .disabled(locked),
+            )
+            .child(
+                nav(cx, "logs", "查询日志", Page::Logs)
+                    .icon(IconName::FileText)
+                    .ghost()
+                    .disabled(locked),
+            )
+            .child(
+                nav(cx, "settings", "设置", Page::Settings)
+                    .icon(IconName::Settings)
+                    .ghost()
+                    .disabled(locked),
+            )
     }
 
     fn header(&self, m: &Manager, cx: &Context<Self>) -> Div {
@@ -500,6 +514,7 @@ impl Desktop {
     fn form_page(&self, m: &Manager, cx: &Context<Self>) -> Div {
         let (title, submit) = match self.page {
             Page::Original => ("原始 Hosts 文件", ""),
+            Page::Settings => ("设置", "保存设置"),
             Page::Adapters => ("网卡接管", if m.enabled { "" } else { "保存选择" }),
             Page::Takeover => ("确认接管系统 Hosts", "确认接管并启用"),
             Page::Create => ("新建配置", "创建配置"),
@@ -516,6 +531,7 @@ impl Desktop {
             .min_h_0()
             .gap_3();
         match self.page {
+            Page::Settings=>body=body.child(self.settings_page(m,cx)),
             Page::Adapters => body=body.child(self.adapter_settings(m,cx)),
             Page::Takeover => {
                 let summary = if m.sandbox {
@@ -590,7 +606,7 @@ impl Desktop {
                         .child(Textarea::new(&self.editor).min_h(px(172.)).h_full());
                 }
             }
-            Page::Rules => unreachable!(),
+            Page::Rules | Page::Logs => unreachable!(),
         }
         let danger = matches!(self.page, Page::Delete | Page::Undo);
         let blocked = match self.page {
@@ -643,10 +659,12 @@ impl Desktop {
     }
 }
 
-impl Render for Desktop {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Desktop {
+    fn workspace(&self, cx: &Context<Self>) -> Div {
         let root = div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
             .bg(rgb(0xffffff))
             .text_color(rgb(INK))
@@ -691,11 +709,34 @@ impl Render for Desktop {
                             ),
                     )
                 })
-                .child(if self.page == Page::Rules {
-                    self.rules(m, cx)
-                } else {
-                    self.form_page(m, cx)
+                .child(match self.page {
+                    Page::Rules => self.rules(m, cx),
+                    Page::Logs => self.logs_page(m, cx),
+                    _ => self.form_page(m, cx),
                 }),
         )
+    }
+}
+
+impl Render for Desktop {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let status = self
+            .manager
+            .as_ref()
+            .map(|manager| live::Status::new(manager, self.offline));
+        let status = status.as_ref().or(self.pending_status.as_ref());
+        let frame = col().size_full().bg(rgb(0xffffff)).text_color(rgb(INK));
+        // GPUI dispatches native non-client hit tests for drag and caption
+        // buttons. Keeping the resizable window style preserves edge resizing.
+        let frame = frame.when(cfg!(windows), |frame| {
+            frame.border_1().border_color(rgb(BORDER)).child(
+                gpui_kit::component::TitleBar::new()
+                    .bg(rgb(SOFT))
+                    .child(hint("Hosts Manager")),
+            )
+        });
+        frame
+            .child(self.workspace(cx))
+            .when_some(status, |frame, st| frame.child(st.footer()))
     }
 }

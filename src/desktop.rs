@@ -2,10 +2,11 @@
 //! operation is in flight, so there is only ever one writer.
 mod adapters;
 mod fields;
+mod live;
 mod views;
 
 use crate::{
-    Config, Manager, Profile,
+    Config, Manager, Profile, QueryLog, Settings,
     platform::{Adapter, Policy},
 };
 use anyhow::{Result, ensure};
@@ -43,27 +44,7 @@ pub fn run(manager: Manager) {
                 }
             })
             .detach();
-            let bounds = Bounds::centered(None, size(px(1100.), px(740.)), cx);
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Hosts Manager".into()),
-                    ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(940.), px(620.))),
-                app_id: Some("hosts-manager".to_owned()),
-                ..Default::default()
-            };
-            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
-                let view = cx.new(|cx| Desktop::new(manager, window, cx));
-                let weak = view.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
-                    weak.upgrade()
-                        .is_none_or(|view| view.read(cx).manager.is_some())
-                });
-                cx.activate(true);
-                view
-            });
+            let opening = open_window(manager, cx);
             cx.spawn(async move |cx| {
                 if let Err(error) = opening.await {
                     eprintln!("无法打开 Hosts Manager 窗口，{error:#}");
@@ -72,6 +53,34 @@ pub fn run(manager: Manager) {
             })
             .detach();
         });
+}
+
+pub(crate) fn open_window(
+    manager: Manager,
+    cx: &mut App,
+) -> Task<Result<(AnyWindowHandle, Entity<Desktop>)>> {
+    let bounds = Bounds::centered(None, size(px(1100.), px(740.)), cx);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            appears_transparent: cfg!(windows),
+            title: Some("Hosts Manager".into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(940.), px(620.))),
+        app_id: Some("hosts-manager".to_owned()),
+        ..Default::default()
+    };
+    gpui_kit::open_window(options, cx, move |window, cx| {
+        let view = cx.new(|cx| Desktop::new(manager, window, cx));
+        let weak = view.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.upgrade()
+                .is_none_or(|view| view.read(cx).manager.is_some())
+        });
+        cx.activate(true);
+        view
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -83,12 +92,19 @@ enum Page {
     Create,
     Global,
     Adapters,
+    Settings,
+    Logs,
     Undo,
     Delete,
 }
 
-struct Desktop {
-    manager: Option<Manager>,
+pub(crate) struct Desktop {
+    pub(crate) manager: Option<Manager>,
+    settings: Settings,
+    log_filter: Entity<InputState>,
+    log_scroll: UniformListScrollHandle,
+    confirm_clear: bool,
+    pending_status: Option<live::Status>,
     page: Page,
     selected: usize,
     selection: adapters::Selection,
@@ -104,6 +120,11 @@ struct Desktop {
 }
 
 impl Desktop {
+    pub(crate) fn report_error(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.error = Some(msg);
+        cx.notify();
+    }
+
     fn new(manager: Manager, w: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::watch_service(cx);
         let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索规则或试算域名"));
@@ -113,10 +134,24 @@ impl Desktop {
             }
         })
         .detach();
+        let log_filter =
+            cx.new(|cx| InputState::new(w, cx).placeholder("搜索域名、类型、配置、来源或结果"));
+        cx.subscribe(&log_filter, |s, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.log_scroll = Default::default();
+                cx.notify()
+            }
+        })
+        .detach();
         Self {
             page: Page::Rules,
             selected: manager.config.active,
             selection: Default::default(),
+            settings: manager.settings.clone(),
+            log_filter,
+            log_scroll: Default::default(),
+            confirm_clear: false,
+            pending_status: None,
             manager: Some(manager),
             name: cx.new(|cx| InputState::new(w, cx).placeholder("例如   本地开发")),
             dns: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用默认上游")),
@@ -128,65 +163,6 @@ impl Desktop {
             stale_form: false,
             offline: false,
         }
-    }
-
-    fn watch_service(cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(5))
-                    .await;
-                let Ok(snapshot) = this.update(cx, |s, _| {
-                    s.manager
-                        .as_ref()
-                        .filter(|m| m.managed)
-                        .map(|m| (s.generation, m.clone()))
-                }) else {
-                    break;
-                };
-                let Some((generation, mut manager)) = snapshot else {
-                    continue;
-                };
-                let (refreshed, result) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let result = manager.refresh();
-                        (manager, result)
-                    })
-                    .await;
-                if this
-                    .update(cx, move |s, cx| {
-                        // A newer user operation owns the state if generations differ.
-                        if s.generation != generation {
-                            return;
-                        }
-                        let offline =
-                            result.is_err() || refreshed.network.starts_with("后台已退出");
-                        if offline != s.offline {
-                            s.offline = offline;
-                            cx.notify();
-                        }
-                        if !matches!(result, Ok(true)) {
-                            return;
-                        }
-                        // A changed revision invalidates pending confirmations. Keep
-                        // form text selectable so a user can copy it before reloading.
-                        if matches!(s.page, Page::Edit | Page::Create | Page::Global) {
-                            s.stale_form = true;
-                        } else {
-                            s.page = Page::Rules;
-                        }
-                        s.selected = refreshed.config.active;
-                        s.manager = Some(refreshed);
-                        cx.notify();
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        })
-        .detach();
     }
 
     fn open(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
@@ -206,6 +182,8 @@ impl Desktop {
             Page::Adapters => {
                 self.selection = adapters::Selection::from_saved(&m.policy, &m.adapters)
             }
+            Page::Settings => self.settings = m.settings.clone(),
+            Page::Logs => self.confirm_clear = false,
             Page::Global => dns = fields::display(&m.config.upstreams),
             Page::Original => text = m.original.clone(),
             Page::Create => {}
@@ -241,6 +219,9 @@ impl Desktop {
         self.stale_form = false;
         self.page = page;
         self.error = None;
+        if page == Page::Logs && m.managed {
+            self.load_logs(cx);
+        }
         cx.notify();
     }
 
@@ -269,6 +250,7 @@ impl Desktop {
             return;
         };
         self.generation += 1;
+        self.pending_status = Some(live::Status::new(&manager, self.offline));
         self.pending = label;
         self.error = None;
         cx.notify();
@@ -287,6 +269,7 @@ impl Desktop {
                     }
                     Err(err) => view.error = Some(format!("{err:#}")),
                 }
+                view.pending_status = None;
                 view.manager = Some(manager);
                 cx.notify();
             });
@@ -342,6 +325,12 @@ impl Desktop {
             return;
         }
         match self.page {
+            Page::Settings => {
+                let settings = self.settings.clone();
+                self.apply("正在保存设置", self.selected, cx, move |m| {
+                    m.save_settings(settings)
+                });
+            }
             Page::Adapters if !m.enabled => {
                 if let Some(policy) = self.selection.policy(&m.adapters) {
                     self.apply("正在保存网卡选择", self.selected, cx, move |m| {
