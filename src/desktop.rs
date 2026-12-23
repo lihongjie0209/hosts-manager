@@ -4,6 +4,7 @@ mod adapters;
 mod fields;
 mod live;
 mod navigation;
+mod notices;
 mod single;
 mod views;
 use crate::SystemLog;
@@ -51,6 +52,7 @@ pub fn run(manager: Manager, background: bool, show_logs: bool) {
                 let mut visible: Option<(AnyWindowHandle, Entity<Desktop>)> = None;
                 let mut tray: Option<Tray> = None;
                 let mut last = None;
+                let mut network = notices::Watch::default();
                 let mut show = !background;
                 let mut error = None;
                 let mut refresh = Instant::now();
@@ -62,12 +64,18 @@ pub fn run(manager: Manager, background: bool, show_logs: bool) {
                             break;
                         }
                     }
-                    let flags = |m: &Manager| (m.settings.tray && !show_logs, m.managed, m.enabled);
+                    let mut notice = None;
+                    let mut flags = |m: &Manager| {
+                        if !show_logs {
+                            notice = network.poll(notices::NetworkState::read(m), Instant::now());
+                        }
+                        (m.settings.tray && !show_logs, m.managed, m.enabled)
+                    };
                     let state = match &visible {
                         Some((_, view)) => {
-                            cx.update(|cx| view.read(cx).manager.as_ref().map(flags))
+                            cx.update(|cx| view.read(cx).manager.as_ref().map(&mut flags))
                         }
-                        None => hidden.as_ref().map(flags),
+                        None => hidden.as_ref().map(&mut flags),
                     };
                     if let Some((requested, managed, enabled)) = state {
                         if last.map(|(t, _, _)| t) != Some(requested) {
@@ -93,6 +101,30 @@ pub fn run(manager: Manager, background: bool, show_logs: bool) {
                             && let Some(t) = &tray
                         {
                             t.update(managed, enabled)
+                        }
+                        if !enabled
+                            && last.is_some_and(|(_, _, was_enabled)| was_enabled)
+                            && let Some((_, view)) = &visible
+                        {
+                            view.update(cx, |s, cx| {
+                                if s.network_notice.take().is_some() {
+                                    cx.notify()
+                                }
+                            });
+                        }
+                        if let Some((title, body)) = notice {
+                            if let Some(t) = &tray {
+                                t.notify(title, &body);
+                            } else if let Some((_, view)) = &visible {
+                                view.update(cx, |s, cx| {
+                                    s.network_notice = s
+                                        .manager
+                                        .as_ref()
+                                        .filter(|m| m.issue.is_none())
+                                        .map(|_| format!("{title}。{body}"));
+                                    cx.notify();
+                                });
+                            }
                         }
                         last = state;
                         let event = tray.as_ref().and_then(Tray::poll);
@@ -274,6 +306,7 @@ pub(crate) struct Desktop {
     single: Option<single::Form>,
     search: Entity<InputState>,
     error: Option<String>,
+    network_notice: Option<String>,
     pending: &'static str,
     generation: u64,
     stale_form: bool,
@@ -332,6 +365,7 @@ impl Desktop {
             editor: cx.new(|cx| TextareaState::new(w, cx)),
             search,
             error: None,
+            network_notice: None,
             pending: "",
             generation: 0,
             stale_form: false,
