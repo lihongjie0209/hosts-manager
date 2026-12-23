@@ -3,6 +3,15 @@ use gpui_kit::component::checkbox::Checkbox;
 
 const BYPASS: &str = "未选中的网卡将保留原 DNS，部分查询可能绕过本地规则。";
 
+fn tunnel(a: &Adapter) -> bool {
+    a.reason.is_none()
+        && !a.smart
+        && matches!(
+            a.name.to_ascii_lowercase().as_str(),
+            "mihomo" | "clash" | "clash tun" | "meta"
+        )
+}
+
 impl Desktop {
     pub(super) fn takeover_targets(&self, m: &Manager, cx: &Context<Self>) -> Div {
         let mode = match &m.policy {
@@ -29,7 +38,9 @@ impl Desktop {
                     .when(blocked, |e| e.text_color(rgb(RED)))
                     .child(m.network.clone()),
             )
-            .child(hint(BYPASS).text_color(rgb(0x914000)))
+            .child(hint(if m.adapters.iter().any(|a|tunnel(a) && !m.targets.contains(&a.id)){
+                "检测到未选中的代理网卡。系统可能优先使用它的 DNS，可在「调整网卡」中同时选择物理网卡和代理网卡。"
+            }else{BYPASS}).text_color(rgb(0x914000)))
     }
 
     pub(super) fn adapter_settings(&self, m: &Manager, cx: &Context<Self>) -> Div {
@@ -48,6 +59,26 @@ impl Desktop {
                         if !locked {
                             s.selection.manual = is_manual;
                             cx.notify()
+                        }
+                    })),
+            );
+        }
+        let pair: Vec<_> = m
+            .adapters
+            .iter()
+            .filter(|a| a.reason.is_none() && (a.smart || tunnel(a)))
+            .map(|a| a.id.clone())
+            .collect();
+        if m.adapters.iter().filter(|a| tunnel(a)).count() == 1 && pair.len() > 1 {
+            mode = mode.child(
+                Button::new("include-tun")
+                    .label("选中物理网卡和代理网卡")
+                    .disabled(locked)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if !locked {
+                            s.selection.manual = true;
+                            s.selection.ids = pair.clone();
+                            cx.notify();
                         }
                     })),
             );

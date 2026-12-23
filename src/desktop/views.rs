@@ -728,9 +728,15 @@ impl Render for Desktop {
         let frame = col().size_full().bg(rgb(0xffffff)).text_color(rgb(INK));
         // GPUI dispatches native non-client hit tests for drag and caption
         // buttons. Keeping the resizable window style preserves edge resizing.
+        let view = cx.weak_entity();
         let frame = frame.when(cfg!(windows), |frame| {
             frame.border_1().border_color(rgb(BORDER)).child(
                 gpui_kit::component::TitleBar::new()
+                    .on_close_window(move |_, window, cx| {
+                        if view.upgrade().is_some_and(|v| v.read(cx).manager.is_some()) {
+                            window.remove_window()
+                        }
+                    })
                     .bg(rgb(SOFT))
                     .child(hint("Hosts Manager")),
             )

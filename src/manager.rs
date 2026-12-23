@@ -1,5 +1,5 @@
 use crate::{
-    Config,
+    Config, QueryLog, Settings, Stats,
     files::Paths,
     ipc,
     platform::{self, Adapter, Network, Policy},
@@ -18,6 +18,9 @@ use std::{
 #[derive(Clone)]
 pub struct Manager {
     pub config: Config,
+    pub settings: Settings,
+    pub stats: Stats,
+    pub logs: Vec<QueryLog>,
     pub managed: bool,
     pub enabled: bool,
     pub sandbox: bool,
@@ -36,7 +39,15 @@ pub struct Manager {
 impl Manager {
     fn new(dir: PathBuf, sandbox: bool, v: View) -> Self {
         let report = service::import(&v.original, &v.baseline);
+        let mut stats = Stats::default();
+        stats.sample(v.counters);
         Self {
+            settings: Settings {
+                logging: v.logging,
+                ..Settings::default()
+            },
+            stats,
+            logs: vec![],
             dir,
             sandbox,
             report,
@@ -52,6 +63,87 @@ impl Manager {
             network: v.network.summary,
             listeners: v.listeners,
         }
+    }
+    fn settings_path(&self) -> PathBuf {
+        self.dir.join(if self.sandbox {
+            "sandbox-settings.json"
+        } else {
+            "settings.json"
+        })
+    }
+    fn restore_settings(&mut self) -> Result<()> {
+        let file = self.settings_path();
+        if file.try_exists()? {
+            let saved: Settings = serde_json::from_slice(&std::fs::read(file)?)?;
+            self.settings.tray = saved.tray;
+            if !self.managed {
+                self.settings.logging = saved.logging;
+            }
+        }
+        self.settings.autostart = !self.sandbox && crate::autostart::enabled().unwrap_or(false);
+        Ok(())
+    }
+    pub fn save_settings(&mut self, next: Settings) -> Result<()> {
+        ensure!(!self.sandbox || !next.autostart, "沙箱无法启用登录自启");
+        let old = self.settings.clone();
+        let update_startup = next.autostart != old.autostart;
+        if update_startup {
+            crate::autostart::set(next.autostart)?
+        }
+        let file = self.settings_path();
+        let save = (|| -> Result<()> {
+            crate::files::atomic_write(&file, &serde_json::to_vec(&next)?)?;
+            if self.managed && next.logging != old.logging {
+                self.perform(Action::Logging(next.logging))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = save {
+            if update_startup {
+                crate::autostart::set(old.autostart)?;
+            }
+            crate::files::atomic_write(&file, &serde_json::to_vec(&old)?)?;
+            return Err(e);
+        }
+        self.settings = next;
+        if !self.settings.logging {
+            self.logs.clear();
+        }
+        Ok(())
+    }
+    fn read_service(&self, action: Action) -> Result<Vec<u8>> {
+        let payload = serde_json::to_vec(&Request {
+            revision: self.revision,
+            action,
+        })?;
+        ipc::request(&self.dir, self.sandbox, false, &payload)
+    }
+    pub fn load_logs(&mut self) -> Result<()> {
+        self.logs = if self.managed && self.settings.logging {
+            serde_json::from_slice(&self.read_service(Action::Logs)?)?
+        } else {
+            vec![]
+        };
+        Ok(())
+    }
+    pub fn clear_logs(&mut self) -> Result<()> {
+        if self.managed {
+            self.read_service(Action::ClearLogs)?;
+        }
+        self.logs.clear();
+        Ok(())
+    }
+    fn replace_view(&mut self, view: View) {
+        let mut next = Self::new(self.dir.clone(), self.sandbox, view);
+        next.settings.tray = self.settings.tray;
+        next.settings.autostart = self.settings.autostart;
+        if !next.managed {
+            next.settings.logging = self.settings.logging;
+        }
+        if next.managed && next.settings.logging {
+            next.logs = std::mem::take(&mut self.logs);
+        }
+        *self = next;
     }
     fn preference(dir: &Path, sandbox: bool) -> PathBuf {
         dir.join(if sandbox {
@@ -122,17 +214,15 @@ impl Manager {
             let policy = Self::preferred(&dir, paths.sandbox)?;
             view.network = platform::inspect(paths.sandbox, policy).0;
         }
-        Ok(Self::new(dir, paths.sandbox, view))
+        let mut manager = Self::new(dir, paths.sandbox, view);
+        manager.restore_settings()?;
+        Ok(manager)
     }
     pub fn refresh(&mut self) -> Result<bool> {
         if !self.managed {
             return Ok(false);
         }
-        let req = serde_json::to_vec(&Request {
-            revision: self.revision,
-            action: Action::Status,
-        })?;
-        let bytes = match ipc::request(&self.dir, self.sandbox, false, &req) {
+        let bytes = match self.read_service(Action::Pulse) {
             Ok(b) => b,
             Err(e) if e.to_string() == "后台服务未运行" => {
                 let changed = self.enabled || !self.network.starts_with("后台已退出");
@@ -143,15 +233,16 @@ impl Manager {
             }
             Err(e) => return Err(e),
         };
-        let view: View = serde_json::from_slice(&bytes)?;
-        if view.revision == self.revision
-            && view.enabled == self.enabled
-            && view.network.summary == self.network
-            && view.network.adapters == self.adapters
+        let (revision, enabled, external, counters): (u64, bool, bool, (u64, u64, u64)) =
+            serde_json::from_slice(&bytes)?;
+        self.stats.sample(counters);
+        if revision == self.revision
+            && enabled == self.enabled
+            && external == self.network.ends_with("hosts 已被外部修改")
         {
             return Ok(false);
         }
-        *self = Self::new(self.dir.clone(), self.sandbox, view);
+        self.replace_view(serde_json::from_slice(&self.read_service(Action::Status)?)?);
         Ok(true)
     }
     fn perform(&mut self, action: Action) -> Result<()> {
@@ -160,16 +251,13 @@ impl Manager {
             action,
         })?;
         let bytes = ipc::request(&self.dir, self.sandbox, true, &payload)?;
-        *self = Self::new(
-            self.dir.clone(),
-            self.sandbox,
-            serde_json::from_slice(&bytes)?,
-        );
+        self.replace_view(serde_json::from_slice(&bytes)?);
         Ok(())
     }
     pub fn takeover(&mut self) -> Result<()> {
         ensure!(!self.network.starts_with("暂不可接管"), "{}", self.network);
         self.perform(Action::Takeover {
+            logging: self.settings.logging,
             original: self.original.clone(),
             baseline: self.baseline.clone(),
             network: Network {
@@ -235,7 +323,7 @@ fn daemon(port: u16, root: Option<&Path>) -> Result<()> {
             service.recover()?;
             return Ok(ipc::SHUTDOWN.to_vec());
         }
-        Ok(serde_json::to_vec(&service.dispatch(req)?)?)
+        service.handle(req)
     });
     let restored = service.recover();
     drop(service);
@@ -290,7 +378,7 @@ pub fn entry() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("无效参数"))?;
     if matches!(action.as_str(), "help" | "-h" | "--help") {
         println!(
-            "hosts-manager [--sandbox DIR] [status | adapters smart | adapters manual ID... | takeover --confirm | enable | disable | undo --confirm | export | import FILE | shutdown | recover]"
+            "hosts-manager [--sandbox DIR] [--background | status | logs | clear-logs | logging on|off | adapters smart | adapters manual ID... | takeover --confirm | enable | disable | undo --confirm | export | import FILE | shutdown | recover]"
         );
         return Ok(());
     }
@@ -299,17 +387,45 @@ pub fn entry() -> Result<()> {
         println!("已检查并恢复未完成的接管操作");
         return Ok(());
     }
+    #[cfg(all(windows, feature = "desktop"))]
+    if matches!(action.as_str(), "" | "--background") {
+        use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        // Only detach a private console created by Explorer.
+        let mut ids = [0; 2];
+        unsafe {
+            if GetConsoleProcessList(ids.as_mut_ptr(), 2) == 1 {
+                FreeConsole();
+            }
+        }
+    }
     let mut manager = Manager::open(sandbox.as_deref())?;
     match action.as_str() {
-        "" => {
+        "" | "--background" => {
             #[cfg(feature = "desktop")]
-            crate::desktop::run(manager);
+            crate::desktop::run(manager, action == "--background");
             #[cfg(not(feature = "desktop"))]
             bail!("请使用 desktop 特性构建，或传入 status");
             #[cfg(feature = "desktop")]
             return Ok(());
         }
         "status" => {}
+        "logs" => {
+            manager.load_logs()?;
+            println!("{}", serde_json::to_string_pretty(&manager.logs)?);
+            return Ok(());
+        }
+        "clear-logs" => manager.clear_logs()?,
+        "logging" => {
+            let logging = match args.next().and_then(|s| s.into_string().ok()).as_deref() {
+                Some("on") => true,
+                Some("off") => false,
+                _ => bail!("用法 logging on|off"),
+            };
+            manager.save_settings(Settings {
+                logging,
+                ..manager.settings.clone()
+            })?;
+        }
         "adapters" => {
             let mode = args.next().context("请指定 smart 或 manual")?;
             let ids = args
@@ -347,6 +463,7 @@ pub fn entry() -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
+            "settings":manager.settings,"stats":manager.stats,
             "managed":manager.managed,"enabled":manager.enabled,"sandbox":manager.sandbox,"network":manager.network,
             "policy":manager.policy, "adapters":manager.adapters, "targets":manager.targets,
         "listeners":manager.listeners,"active":manager.config.profiles[manager.config.active].name,

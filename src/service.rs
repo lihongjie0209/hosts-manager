@@ -18,10 +18,15 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub enum Action {
     Status,
+    Logs,
+    ClearLogs,
+    Logging(bool),
+    Pulse,
     Takeover {
         original: String,
         baseline: String,
         network: Network,
+        logging: bool,
     },
     Enable(bool),
     Save(Config),
@@ -46,6 +51,10 @@ pub struct View {
     pub enabled: bool,
     pub managed: bool,
     pub listeners: Vec<SocketAddr>,
+    #[serde(default)]
+    pub counters: (u64, u64, u64),
+    #[serde(default)]
+    pub logging: bool,
 }
 
 pub fn import(original: &str, baseline: &str) -> rules::Report {
@@ -87,6 +96,8 @@ pub fn preview(paths: &Paths, network: Network) -> Result<View> {
         enabled: false,
         managed: false,
         listeners: vec![],
+        counters: (0, 0, 0),
+        logging: false,
     })
 }
 
@@ -106,6 +117,8 @@ struct Journal {
     snapshot: Option<platform::Snapshot>,
     #[serde(default)]
     network: Network,
+    #[serde(default)]
+    logging: bool,
     phase: Phase,
 }
 impl Journal {
@@ -129,6 +142,7 @@ pub struct Service {
     paths: Paths,
     state: Option<Journal>,
     server: Option<Server>,
+    logs: crate::dns::QueryLogs,
     _lock: fs::File,
 }
 
@@ -166,6 +180,7 @@ impl Service {
             paths,
             state,
             server: None,
+            logs: Default::default(),
             _lock: lock,
         };
         if let Some(s) = service.state.as_mut()
@@ -174,6 +189,9 @@ impl Service {
             s.network = platform::inspect(service.paths.sandbox, s.network.policy.clone()).0;
         }
         service.recover()?;
+        service
+            .logs
+            .set_enabled(service.state.as_ref().is_some_and(|s| s.logging));
         Ok(service)
     }
     fn commit(&mut self, mut state: Journal) -> Result<()> {
@@ -202,6 +220,8 @@ impl Service {
         }
         Ok(View {
             revision: s.revision,
+            logging: s.logging,
+            counters: self.logs.counters(),
             config: s.config.clone(),
             original: s.original.clone(),
             baseline: s.baseline.clone(),
@@ -239,6 +259,7 @@ impl Service {
                 let archived = self.paths.dir.join(format!("archive-{}.json", s.revision));
                 fs::rename(self.paths.dir.join("journal.json"), archived)?;
                 self.state = None;
+                self.logs = Default::default();
             }
             Phase::Active => {
                 s.phase = Phase::Paused;
@@ -258,6 +279,7 @@ impl Service {
                 baseline: v.baseline.clone(),
                 config: v.config.clone(),
                 phase: Phase::Migrating,
+                logging: v.logging,
                 snapshot: None,
                 network: v.network.clone(),
             }
@@ -302,10 +324,12 @@ impl Service {
             ip: "192.0.2.41".parse()?,
             comment: String::new(),
         });
-        let server = Server::start(&addresses, profile, pool.clone())
+        self.logs.set_enabled(state.logging);
+        let server = Server::start_with_logs(&addresses, profile, pool.clone(), self.logs.clone())
             .context("DNS 监听失败，请检查端口是否占用")?;
         for addr in server.addrs() {
-            probe_dns(*addr, &probe)?;
+            probe_dns(*addr, &probe)
+                .with_context(|| format!("本地 DNS 自检失败，监听地址 {addr}"))?;
         }
         if !self.paths.sandbox {
             crate::dns::check_upstream(&pool)?;
@@ -329,13 +353,7 @@ impl Service {
             }
             self.flush();
             if !self.paths.sandbox {
-                let resolved = (format!("{probe}."), 0).to_socket_addrs()?;
-                ensure!(
-                    resolved
-                        .into_iter()
-                        .any(|s| s.ip() == std::net::Ipv4Addr::new(192, 0, 2, 41)),
-                    "系统解析验证未通过"
-                );
+                verify_system(&probe, &state.network)?;
             }
             self.server
                 .as_ref()
@@ -379,6 +397,29 @@ impl Service {
         }
         Ok(())
     }
+    pub fn handle(&mut self, request: Request) -> Result<Vec<u8>> {
+        match request.action {
+            Action::Logs => Ok(serde_json::to_vec(&self.logs.list())?),
+            Action::ClearLogs => {
+                self.logs.clear();
+                Ok(Vec::new())
+            }
+            Action::Pulse => {
+                let revision = self.state.as_ref().map_or(0, |s| s.revision);
+                let external = self
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| self.paths.read().as_ref().ok() != Some(&s.baseline));
+                Ok(serde_json::to_vec(&(
+                    revision,
+                    self.server.is_some(),
+                    external,
+                    self.logs.counters(),
+                ))?)
+            }
+            _ => Ok(serde_json::to_vec(&self.dispatch(request)?)?),
+        }
+    }
     pub fn dispatch(&mut self, request: Request) -> Result<View> {
         if !matches!(request.action, Action::Status | Action::Shutdown) {
             ensure!(
@@ -388,13 +429,22 @@ impl Service {
         }
         match request.action {
             Action::Status => {}
+            Action::Logs | Action::ClearLogs | Action::Pulse => bail!("无效的状态请求"),
+            Action::Logging(on) => {
+                let mut state = self.state.clone().context("尚未接管")?;
+                state.logging = on;
+                self.commit(state)?;
+                self.logs.set_enabled(on);
+            }
             Action::Takeover {
                 original,
                 baseline,
                 network,
+                logging,
             } => {
                 ensure!(self.state.is_none(), "已接管");
-                let view = preview(&self.paths, network)?;
+                let mut view = preview(&self.paths, network)?;
+                view.logging = logging;
                 ensure!(
                     view.original == original && view.baseline == baseline,
                     "系统配置已变更，请重新打开后确认"
@@ -442,6 +492,47 @@ impl Service {
     }
 }
 
+fn verify_system(probe: &str, network: &Network) -> Result<()> {
+    let mut last = String::new();
+    for i in 0..3 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        match (format!("{probe}."), 0).to_socket_addrs() {
+            Ok(answers) => {
+                let ips = answers.map(|a| a.ip()).collect::<Vec<_>>();
+                if ips.contains(&std::net::Ipv4Addr::new(192, 0, 2, 41).into()) {
+                    return Ok(());
+                }
+                last = ips
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if last.is_empty() {
+                    last = "无地址".into()
+                }
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    let other = network
+        .adapters
+        .iter()
+        .filter(|a| a.reason.is_none() && !network.targets.contains(&a.id))
+        .map(|a| a.name.clone())
+        .collect::<Vec<_>>();
+    let hint = if other.is_empty() {
+        "检查系统 DNS 策略及 TUN 的 DNS 转发设置。".to_owned()
+    } else {
+        format!(
+            "未选网卡（{}）也提供 DNS。请在「网卡接管」核对手动选择，或检查代理软件的 DNS 设置。",
+            other.join("、")
+        )
+    };
+    bail!("本机监听正常，但系统查询应返回 192.0.2.41，实际为 {last}。{hint}")
+}
+
 fn probe_dns(addr: SocketAddr, domain: &str) -> Result<()> {
     use hickory_proto::{
         op::{Message, Query},
@@ -457,18 +548,41 @@ fn probe_dns(addr: SocketAddr, domain: &str) -> Result<()> {
     })?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
     socket.connect(addr)?;
-    socket.send(&q.to_vec()?)?;
-    let mut buf = [0; 512];
-    let n = socket.recv(&mut buf)?;
-    let reply = Message::from_vec(&buf[..n])?;
-    ensure!(
-        reply.id() == q.id()
-            && reply
-                .answers()
-                .iter()
-                .any(|a| a.data().to_string() == "192.0.2.41"),
-        "DNS 自检失败"
-    );
+    let check = |buf: &[u8]| -> Result<()> {
+        let reply = Message::from_vec(buf)?;
+        ensure!(
+            reply.id() == q.id()
+                && reply
+                    .answers()
+                    .iter()
+                    .any(|a| a.data().to_string() == "192.0.2.41"),
+            "DNS 自检返回异常"
+        );
+        Ok(())
+    };
+    let bytes = q.to_vec()?;
+    (|| -> Result<()> {
+        socket.send(&bytes)?;
+        let mut buf = [0; 512];
+        let n = socket.recv(&mut buf)?;
+        check(&buf[..n])
+    })()
+    .context("UDP 查询失败")?;
+    (|| -> Result<()> {
+        use std::io::{Read, Write};
+        let timeout = Duration::from_secs(2);
+        let mut tcp = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+        tcp.set_read_timeout(Some(timeout))?;
+        tcp.set_write_timeout(Some(timeout))?;
+        tcp.write_all(&(bytes.len() as u16).to_be_bytes())?;
+        tcp.write_all(&bytes)?;
+        let mut length = [0; 2];
+        tcp.read_exact(&mut length)?;
+        let mut answer = vec![0; u16::from_be_bytes(length) as usize];
+        tcp.read_exact(&mut answer)?;
+        check(&answer)
+    })()
+    .context("TCP 查询失败")?;
     Ok(())
 }
 
@@ -486,6 +600,7 @@ mod tests {
             original: v.original,
             baseline: v.baseline,
             network: v.network,
+            logging: false,
         };
         assert!(
             s.dispatch(Request {
@@ -557,6 +672,7 @@ mod tests {
             snapshot: None,
             network: v.network.clone(),
             phase: Phase::Migrating,
+            logging: v.logging,
         })?;
         p.replace(&v.original, &v.baseline)?;
         drop(s);

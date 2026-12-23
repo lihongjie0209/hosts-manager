@@ -73,3 +73,11 @@ Get-DnsClientServerAddress | Select-Object InterfaceIndex, AddressFamily, Server
 ## 平台限制
 
 [微软的 netsh interface 命令参考](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-interface)中，IPv4 和 IPv6 的 `set dnsservers` 均未列出 `store=active`。苹果的 [SCDynamicStoreAddTemporaryValue](https://developer.apple.com/documentation/systemconfiguration/scdynamicstoreaddtemporaryvalue%28_%3A_%3A_%3A%29) 仅能添加尚不存在的键，不能通用地替换已有的 DNS 配置。两者都无法为当前实现保证断电后的自动恢复。Linux 的 [nmcli device modify](https://networkmanager.dev/docs/api/latest/nmcli.html) 只临时修改活动连接。
+
+### Windows 同时运行 Mihomo TUN
+
+如果回环 UDP 和 TCP 自检成功，但系统查询没有返回预期的 192.0.2.41，请检查其他网卡提供的 DNS。系统返回代理的 Fake-IP 地址说明查询可能经由代理处理，仅凭这个结果无法判定代理拦截了回环流量。
+
+1. 用 PowerShell 运行 `Get-DnsClientServerAddress`，核对物理网卡和代理网卡。智能选择只包含符合条件的物理网卡。
+2. 希望本地规则先响应时，可在「网卡接管」手动同时选择物理网卡与代理网卡，核对目标后保存并确认接管。该选项会改写所选网卡的 DNS。若未命中规则仍需使用代理，请先确认代理 DNS 地址可独立访问，且不会使用系统 DNS 回查本服务，再将它设置为上游。默认合并的网卡上游可能优先走物理网卡，影响分流和域名隐私。
+3. 对比直接查询和系统查询，再验证普通外部域名以及代理分流行为。测试失败请暂停。关闭或重启 TUN 前先暂停接管，避免网卡重建导致原 GUID 无法恢复。暂停后刷新网卡并重新选择。

@@ -18,7 +18,7 @@ use gpui_kit::{
     *,
 };
 
-pub fn run(manager: Manager) {
+pub fn run(manager: Manager, background: bool) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -38,18 +38,150 @@ pub fn run(manager: Manager) {
                 theme.button_danger_active = rgb(0x7a271a).into();
                 theme.button_danger_foreground = rgb(0xffffff).into();
             });
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
-            let opening = open_window(manager, cx);
+            cx.set_quit_mode(QuitMode::Explicit);
             cx.spawn(async move |cx| {
-                if let Err(error) = opening.await {
-                    eprintln!("无法打开 Hosts Manager 窗口，{error:#}");
-                    cx.update(|cx| cx.quit());
+                use crate::tray::{Event, Tray};
+                use std::time::{Duration, Instant};
+                let mut hidden = Some(manager);
+                let mut visible: Option<(AnyWindowHandle, Entity<Desktop>)> = None;
+                let mut tray: Option<Tray> = None;
+                let mut last = None;
+                let mut show = !background;
+                let mut error = None;
+                let mut refresh = Instant::now();
+                loop {
+                    if visible.is_some() && cx.update(|cx| cx.windows().is_empty()) {
+                        let (_, view) = visible.take().unwrap();
+                        hidden = view.update(cx, |s, _| s.manager.take());
+                        if tray.is_none() {
+                            break;
+                        }
+                    }
+                    let flags = |m: &Manager| (m.settings.tray, m.managed, m.enabled);
+                    let state = match &visible {
+                        Some((_, view)) => {
+                            cx.update(|cx| view.read(cx).manager.as_ref().map(flags))
+                        }
+                        None => hidden.as_ref().map(flags),
+                    };
+                    if let Some((requested, managed, enabled)) = state {
+                        if last.map(|(t, _, _)| t) != Some(requested) {
+                            tray = if requested {
+                                Tray::start()
+                                    .map_err(|e| {
+                                        if background
+                                            || last.is_some()
+                                            || !cfg!(target_os = "linux")
+                                        {
+                                            error = Some(format!("无法启动托盘，{e:#}"));
+                                        }
+                                    })
+                                    .ok()
+                            } else {
+                                None
+                            };
+                            if tray.is_none() {
+                                show = true
+                            }
+                        }
+                        if state != last
+                            && let Some(t) = &tray
+                        {
+                            t.update(managed, enabled)
+                        }
+                        last = state;
+                        match tray.as_ref().and_then(Tray::poll) {
+                            Some(Event::Show) => show = true,
+                            Some(Event::Toggle) if managed => {
+                                if let Some((_, view)) = &visible {
+                                    view.update(cx, |s, cx| {
+                                        s.apply("正在切换解析", s.selected, cx, move |m| {
+                                            m.set_enabled(!enabled)
+                                        })
+                                    });
+                                } else if let Some(mut m) = hidden.take() {
+                                    let (m, result) = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            let result =
+                                                m.refresh().and_then(|_| m.set_enabled(!m.enabled));
+                                            (m, result)
+                                        })
+                                        .await;
+                                    hidden = Some(m);
+                                    if let Err(e) = result {
+                                        error = Some(format!("切换失败，{e:#}"))
+                                    }
+                                }
+                            }
+                            Some(Event::Quit) => {
+                                let m = match &visible {
+                                    Some((_, view)) => {
+                                        view.update(cx, |s, _| s.manager.take().unwrap())
+                                    }
+                                    None => hidden.take().unwrap(),
+                                };
+                                let (m, result) = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let result = m.shutdown();
+                                        (m, result)
+                                    })
+                                    .await;
+                                match result {
+                                    Ok(()) => break,
+                                    Err(e) if e.to_string() == "后台服务未运行" => break,
+                                    Err(e) => error = Some(format!("退出失败，{e:#}")),
+                                }
+                                if let Some((_, v)) = &visible {
+                                    v.update(cx, |s, _| s.manager = Some(m))
+                                } else {
+                                    hidden = Some(m)
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if show || error.is_some() {
+                        if let Some((handle, _)) = &visible {
+                            let _ = handle.update(cx, |_, w, cx| {
+                                w.activate_window();
+                                cx.activate(true)
+                            });
+                        } else if let Some(m) = hidden.take() {
+                            match cx.update(|cx| open_window(m, cx)).await {
+                                Ok(pair) => visible = Some(pair),
+                                Err(e) => {
+                                    eprintln!("打开窗口失败，{e:#}");
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(msg) = error.take()
+                            && let Some((_, v)) = &visible
+                        {
+                            v.update(cx, |s, cx| s.report_error(msg, cx));
+                        }
+                        show = false;
+                    } else if refresh.elapsed() >= Duration::from_secs(2)
+                        && let Some(mut m) = hidden.take()
+                    {
+                        hidden = Some(
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = m.refresh();
+                                    m
+                                })
+                                .await,
+                        );
+                        refresh = Instant::now();
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
                 }
+                drop(tray);
+                cx.update(|cx| cx.quit());
             })
             .detach();
         });

@@ -47,6 +47,14 @@ Windows 解压后双击 `sandbox.cmd`。Linux 预览包解压后运行 `./sandbo
 ./hosts-manager --sandbox ./demo adapters smart
 ```
 
+## 托盘、登录自启与查询日志
+
+设置页保存后生效。托盘默认开启，关闭窗口后可从托盘重新打开，或切换已经接管的 DNS。托盘完全退出会暂停接管并停止后台，保留导入的配置。关闭托盘或系统不提供托盘时，关闭窗口仍会保留独立的 DNS 进程，可用 shutdown 停止。Linux 托盘需要支持 StatusNotifierItem 的桌面环境。
+
+登录自启默认关闭，仅启动当前用户的应用，开启托盘时以后台方式进入。不会替用户确认接管。移动程序前先取消自启，在新位置重新设置。
+
+查询日志默认关闭。开启后在内存中保留最近 500 条请求，关闭或清空时删除记录。状态栏按约两秒的间隔显示客户端 DNS 请求速率及收发数据量，不含上游流量和内部自检，悬停可查看累计数据。
+
 ## 真实模式与兼容范围
 
 不带参数启动桌面端。第一次接管需要授权。Linux 使用 pkexec，macOS 使用 osascript，Windows 使用 UAC。仅从可信且不会被其他用户替换的位置运行。勿以管理员权限启动整个 GUI。只读查看可用 `status`。已有接管记录而服务离线时，打开应用可能要求授权以恢复 DNS。
@@ -59,12 +67,15 @@ Windows 解压后双击 `sandbox.cmd`。Linux 预览包解压后运行 `./sandbo
 
 真实启用要求本机 127.0.0.1 和 ::1 的 UDP/TCP 53 均可用，上游能回答根域 NS 查询。网卡切换后验证系统解析器能解析随机测试名。切换配置时热更新并尽力刷新系统缓存，应用自己的缓存、DoH 或容器独立解析可能绕过本服务。开关不会自动跟踪所有网络变化。切换网络或连接 VPN 前先暂停。
 
-后台和守护进程独立于桌面窗口。当前版本由同一个按需提权的后台进程处理 DNS 与系统操作，尚未拆成低权限 DNS 和最小特权助手。控制通道仅监听本机，使用随机凭证和消息认证，首次回连依赖本机环境，尚未完成系统级对端身份与权限审计。状态文件包含域名和原文，避免共享。Unix 保留普通属主、组和权限，未验证特殊 ACL、扩展属性和安全标签。仅支持 2 MiB 以内 UTF-8 常规 hosts 文件。遇到外部修改不会强制覆盖。无托盘、安装器、开机自启、自动恢复原有启用状态或运行中自动切换网卡的功能。
+后台和守护进程独立于桌面窗口。当前版本由同一个按需提权的后台进程处理 DNS 与系统操作，尚未拆成低权限 DNS 和最小特权助手。控制通道仅监听本机，使用随机凭证和消息认证，首次回连依赖本机环境，尚未完成系统级对端身份与权限审计。状态文件包含域名和原文，避免共享。Unix 保留普通属主、组和权限，未验证特殊 ACL、扩展属性和安全标签。仅支持 2 MiB 以内 UTF-8 常规 hosts 文件。遇到外部修改不会强制覆盖。尚无安装器。登录自启不会自动恢复原有启用状态，运行中也不会自动切换网卡。
 
 ## CLI 和开发
 
 ```sh
 hosts-manager [--sandbox DIR] status
+hosts-manager [--sandbox DIR] logging on|off
+hosts-manager [--sandbox DIR] logs
+hosts-manager [--sandbox DIR] clear-logs
 hosts-manager [--sandbox DIR] adapters smart
 hosts-manager [--sandbox DIR] adapters manual ID [ID ...]
 hosts-manager [--sandbox DIR] takeover --confirm
