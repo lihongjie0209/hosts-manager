@@ -13,7 +13,7 @@ impl live::Status {
             .gap_3()
             .border_t_1()
             .border_color(rgb(BORDER))
-            .bg(rgb(SOFT))
+            .bg(rgb(0xffffff))
             .text_size(px(12.))
             .text_color(rgb(MUTED))
             .tooltip(move |w, cx| Tooltip::new(detail.clone()).build(w, cx))
@@ -172,8 +172,7 @@ impl Desktop {
                                 s.confirm_clear = true;
                                 cx.notify()
                             })),
-                    )
-                    .child(nav(cx, "back", "返回", Page::Rules)),
+                    ),
             )
             .child(
                 row().child(grow().child(hint(note))).child(
@@ -236,6 +235,8 @@ impl Desktop {
         }
 
         let mut table = col()
+            .bg(rgb(0xffffff))
+            .shadow_xs()
             .flex_1()
             .min_h_0()
             .rounded_lg()
