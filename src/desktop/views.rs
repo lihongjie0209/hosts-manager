@@ -69,7 +69,7 @@ fn nav(cx: &Context<Desktop>, id: &'static str, text: &'static str, page: Page) 
 
 impl Desktop {
     fn sidebar(&self, m: &Manager, cx: &Context<Self>) -> Div {
-        let locked = self.page != Page::Rules;
+        let locked = self.page != Page::Rules || self.offline;
         let mut list = col()
             .gap_1()
             .id("profiles")
@@ -184,7 +184,9 @@ impl Desktop {
 
     fn header(&self, m: &Manager, cx: &Context<Self>) -> Div {
         let running = m.enabled && !self.offline;
-        let status = if self.offline {
+        let status = if m.network.starts_with("后台已退出") {
+            m.network.clone()
+        } else if self.offline {
             "无法连接后台，运行状态未知".to_owned()
         } else if !m.managed {
             "未接管，使用系统 Hosts".to_owned()
@@ -269,7 +271,7 @@ impl Desktop {
             .when(!m.managed, |e| {
                 e.child(nav(cx, "takeover", "接管并启用", Page::Takeover).primary())
             })
-            .when(m.managed, |e| {
+            .when(m.managed && !self.offline, |e| {
                 e.when(self.selected != 0 && !active, |e| {
                     e.child(nav(cx, "delete", "删除", Page::Delete).ghost())
                 })
@@ -342,7 +344,7 @@ impl Desktop {
                         .text_color(rgb(MUTED))
                         .child(Icon::new(IconName::Inbox).large())
                         .child(if !query.is_empty() {
-                            "没有匹配的规则"
+                            "没有包含该关键词的规则"
                         } else if m.managed {
                             "点击「编辑配置」添加第一条映射"
                         } else {
@@ -392,7 +394,11 @@ impl Desktop {
             })
             .child(
                 row()
-                    .child(label(format!("解析规则   {count}")))
+                    .child(label(if query.is_empty() {
+                        format!("解析规则   {count}")
+                    } else {
+                        format!("文本筛选   {count} / {}", p.rules.len())
+                    }))
                     .child(grow())
                     .child(
                         div().w(px(248.)).child(
@@ -426,15 +432,17 @@ impl Desktop {
             .child(table)
     }
 
-    fn rule_row(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
+    fn rule_row(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let m = self.manager.as_ref()?;
         let r = m.config.profiles[self.selected].rules.get(index)?;
+        let details = format!("{}\n{}\n{}", r.domain, r.ip, r.comment);
         let cell = if m.managed {
             row().justify_center().child(
                 Switch::new(("rule", index))
                     .accessibility_label(r.domain.clone())
                     .small()
                     .checked(r.enabled)
+                    .disabled(self.offline)
                     .on_change(cx.listener(move |s, on: &bool, _, cx| {
                         if let Some(m) = &s.manager {
                             let mut c = m.config.clone();
@@ -456,6 +464,10 @@ impl Desktop {
         };
         Some(
             row()
+                .id(("rule-row", index))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(details.clone()).build(window, cx)
+                })
                 .w_full()
                 .px_4()
                 .h(px(44.))
@@ -495,13 +507,27 @@ impl Desktop {
             .gap_3();
         match self.page {
             Page::Takeover => {
-                body=body.child(label(self.summary(m)))
-                    .child(if m.sandbox{"仅模拟备份、导入及重置，系统文件和网卡保持不变。"}else{"接管影响本机所有用户。将备份原文件和网卡 DNS，导入有效规则，启用本地 DNS，并将系统 Hosts 重置为下方内容。"})
-                    .child(hint("重复项将合并，异常内容将跳过。同一域名可返回多个地址。"))
-                    .child(label("网络与原上游")).child(div().bg(rgb(SOFT)).p_3().rounded_lg().child(m.network.clone()))
-                    .child(label("重置后的 Hosts 文件")).child(mono().bg(rgb(SOFT)).p_3().rounded_lg().child(m.baseline.clone()))
-                    .when(!m.report.errors.is_empty(),|e|e.child(label("异常记录").text_color(rgb(RED))).child(m.report.errors.join("\n")))
-                    .when(!m.report.conflicts.is_empty(),|e|e.child(label("多地址域名")).child(m.report.conflicts.join("\n")));
+                let summary = if m.sandbox {
+                    "仅模拟备份、导入及重置，系统文件和网卡保持不变。"
+                } else {
+                    "接管影响本机所有用户。将备份原文件和网卡 DNS，导入有效规则，启用本地 DNS，并将系统 Hosts 重置为下方内容。"
+                };
+                body=body.child(label(self.summary(m))).child(summary)
+                    .child(hint("重复项将合并，异常内容将跳过。同一域名可返回多个地址。"));
+                if !m.sandbox {
+                    let warning="Windows 和 macOS 重启前请先暂停服务。意外断电后请重新打开程序恢复 DNS。";
+                    body=body.child(hint(warning).text_color(rgb(0x914000)));
+                }
+                body=body.child(label("网络与原上游"))
+                    .child(div().bg(rgb(SOFT)).p_3().rounded_lg().child(m.network.clone()))
+                    .child(label("重置后的 Hosts 文件"))
+                    .child(mono().bg(rgb(SOFT)).p_3().rounded_lg().child(m.baseline.clone()));
+                if !m.report.errors.is_empty(){
+                    body=body.child(label("异常记录").text_color(rgb(RED))).child(m.report.errors.join("\n"));
+                }
+                if !m.report.conflicts.is_empty(){
+                    body=body.child(label("多地址域名")).child(m.report.conflicts.join("\n"));
+                }
             }
             Page::Original => {
                 body = body.child(Textarea::new(&self.editor).readonly(true).h_full())
@@ -513,6 +539,12 @@ impl Desktop {
                     } else {
                         "将恢复备份的系统 Hosts 文件和网卡 DNS，原始映射将重新生效。"
                     })
+                    .child("当前配置将归档。再次接管会重新读取系统 Hosts，不会自动导入已归档的配置。")
+                    .child(hint(if m.sandbox {
+                        "如需保留副本，撤销前请在命令行运行 hosts-manager --sandbox 目录 export > profiles.json"
+                    } else {
+                        "如需保留副本，撤销前请在命令行运行 hosts-manager export > profiles.json"
+                    }))
                     .child(hint("如果只需暂停自定义解析，请取消并关闭全局开关。"))
             }
             Page::Delete => {
@@ -523,15 +555,30 @@ impl Desktop {
             }
             Page::Edit | Page::Create | Page::Global => {
                 let global = self.page == Page::Global;
-                body=body.when(!global,|e|e.child(label("配置名称")).child(Input::new(&self.name).readonly(self.page==Page::Edit&&self.selected==0)))
-                    .child(label(if global{"上游地址"}else{"独立上游 DNS"}))
-                    .child(Input::new(&self.dns))
-                    .child(hint(if global{"留空自动获取。多个地址用逗号分隔，例如 192.0.2.1, [2001:db8::1]:53"}else{"留空继承全局。多个地址用逗号分隔，例如 192.0.2.1, 192.0.2.2:53"}))
-                    .when(!global,|e|e.child(label("解析规则"))
-                        .child(hint("每行一条，例如 127.0.0.1 *.dev.test # 备注。通配符只匹配子域名，行首加 ! 暂停规则。"))
-                        .child(Textarea::new(&self.editor).min_h(px(172.)).h_full()))
-                    .when(global,|e|e.child(label("当前网络")).child(hint(m.network.clone()))
-                        .when(!m.listeners.is_empty()&&!self.offline,|e|e.child(label("本地 DNS 监听地址")).child(hint(m.listeners.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")))));
+                if !global {
+                    let fixed=self.page==Page::Edit && self.selected==0;
+                    body=body.child(label("配置名称")).child(Input::new(&self.name).readonly(fixed));
+                }
+                let dns_hint=if global && m.sandbox {
+                    "沙箱没有默认上游。多个地址用逗号分隔，例如 192.0.2.1, 192.0.2.2:53"
+                } else if global {
+                    "留空自动获取。多个地址用逗号分隔，例如 192.0.2.1, [2001:db8::1]:53"
+                } else {
+                    "留空继承全局。多个地址用逗号分隔，例如 192.0.2.1, 192.0.2.2:53"
+                };
+                body=body.child(label(if global{"上游地址"}else{"独立上游 DNS"}))
+                    .child(Input::new(&self.dns)).child(hint(dns_hint));
+                if global {
+                    body=body.child(label("当前网络")).child(hint(m.network.clone()));
+                    if !m.listeners.is_empty()&&!self.offline {
+                        let addresses=m.listeners.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                        body=body.child(label("本地 DNS 监听地址")).child(hint(addresses));
+                    }
+                }else{
+                    let help="每行一条，例如 127.0.0.1 *.dev.test # 备注。通配符只匹配子域名，行首加 ! 暂停规则。";
+                    body=body.child(label("解析规则")).child(hint(help))
+                        .child(Textarea::new(&self.editor).min_h(px(172.)).h_full());
+                }
             }
             Page::Rules => unreachable!(),
         }
@@ -570,7 +617,7 @@ impl Desktop {
                         e.child(
                             Button::new("confirm")
                                 .label(submit)
-                                .disabled(self.stale_form)
+                                .disabled(self.stale_form || self.offline)
                                 .when(danger, |b| b.danger())
                                 .when(!danger, |b| b.primary())
                                 .on_click(cx.listener(|s, _, _, cx| s.confirm(cx))),

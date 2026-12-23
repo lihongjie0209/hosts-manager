@@ -28,6 +28,10 @@ pub fn run(manager: Manager) {
                 theme.button_primary_hover = theme.primary_hover;
                 theme.button_primary_active = theme.primary_active;
                 theme.button_primary_foreground = theme.primary_foreground;
+                theme.button_danger = rgb(0xb42318).into();
+                theme.button_danger_hover = rgb(0x912018).into();
+                theme.button_danger_active = rgb(0x7a271a).into();
+                theme.button_danger_foreground = rgb(0xffffff).into();
             });
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -125,9 +129,12 @@ impl Desktop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(5))
                     .await;
-                let Ok(snapshot) =
-                    this.update(cx, |s, _| s.manager.clone().map(|m| (s.generation, m)))
-                else {
+                let Ok(snapshot) = this.update(cx, |s, _| {
+                    s.manager
+                        .as_ref()
+                        .filter(|m| m.managed)
+                        .map(|m| (s.generation, m.clone()))
+                }) else {
                     break;
                 };
                 let Some((generation, mut manager)) = snapshot else {
@@ -146,7 +153,8 @@ impl Desktop {
                         if s.generation != generation {
                             return;
                         }
-                        let offline = result.is_err();
+                        let offline =
+                            result.is_err() || refreshed.network.starts_with("后台已退出");
                         if offline != s.offline {
                             s.offline = offline;
                             cx.notify();
@@ -204,7 +212,9 @@ impl Desktop {
             });
             self.dns = cx.new(|cx| {
                 InputState::new(w, cx)
-                    .placeholder(if page == Page::Global {
+                    .placeholder(if page == Page::Global && m.sandbox {
+                        "沙箱无默认上游"
+                    } else if page == Page::Global {
                         "自动使用网络提供的 DNS"
                     } else {
                         "继承全局上游"
@@ -231,6 +241,9 @@ impl Desktop {
         cx: &mut Context<Self>,
         action: impl FnOnce(&mut Manager) -> Result<()> + Send + 'static,
     ) {
+        if self.offline {
+            return;
+        }
         let Some(mut manager) = self.manager.take() else {
             return;
         };
