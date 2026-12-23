@@ -443,6 +443,8 @@ fn daemon(port: u16, root: Option<&Path>) -> Result<()> {
     result
 }
 
+mod cli;
+
 pub fn entry() -> Result<()> {
     let mut args = env::args_os().skip(1).peekable();
     let mode = args
@@ -470,42 +472,13 @@ pub fn entry() -> Result<()> {
         }
         return Ok(());
     }
-    let sandbox = if mode == "--sandbox" {
-        args.next();
-        Some(PathBuf::from(
-            args.next().context("--sandbox 需要独立目录")?,
-        ))
-    } else {
-        None
-    };
-    let action = args
-        .next()
-        .unwrap_or_default()
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("无效参数"))?;
-    if matches!(action.as_str(), "help" | "-h" | "--help") {
-        println!(
-            "hosts-manager [--sandbox DIR] [--background | --show-logs | status | system-logs | clear-system-logs | logs | clear-logs | logging on|off | adapters smart | adapters manual ID... | takeover --confirm | enable | disable | undo --confirm | export | import FILE | shutdown | recover]"
-        );
-        return Ok(());
-    }
-    if matches!(action.as_str(), "system-logs" | "clear-system-logs") {
-        let dir = Manager::data_dir(sandbox.as_deref())?;
-        let history = History::new(&dir, sandbox.is_some());
-        if action == "system-logs" {
-            println!("{}", serde_json::to_string_pretty(&history.read()?)?);
-        } else if dir.exists() {
-            history.clear()?;
-        }
-        return Ok(());
-    }
-    if action == "recover" {
-        let _ = Service::open(Paths::new(sandbox.as_deref())?)?;
-        println!("已检查并恢复未完成的接管操作");
-        return Ok(());
-    }
+    cli::run(args)
+}
+
+#[cfg(feature = "desktop")]
+fn launch_desktop(sandbox: Option<&Path>, action: &str) -> Result<()> {
     #[cfg(all(windows, feature = "desktop"))]
-    if matches!(action.as_str(), "" | "--background" | "--show-logs") {
+    {
         use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
         // Only detach a private console created by Explorer.
         let mut ids = [0; 2];
@@ -515,109 +488,36 @@ pub fn entry() -> Result<()> {
             }
         }
     }
-    let mut manager = Manager::open(sandbox.as_deref())?;
-    match action.as_str() {
-        "" | "--background" | "--show-logs" => {
-            #[cfg(feature = "desktop")]
-            {
-                manager.event(
-                    "信息",
-                    "桌面",
-                    if action == "--show-logs" {
-                        "已打开日志窗口"
-                    } else if manager.sandbox {
-                        "已打开沙箱"
-                    } else {
-                        "已启动 Hosts Manager"
-                    },
-                );
-                if manager.enabled {
-                    manager.event(
-                        "信息",
-                        "服务",
-                        format!(
-                            "已连接本地 DNS · {}",
-                            manager
-                                .listeners
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join("、")
-                        ),
-                    );
-                    manager.event("信息", "上游", manager.upstream_summary());
-                } else if manager.network.starts_with("暂不可接管") {
-                    manager.event("警告", "网卡", &manager.network);
-                }
-                crate::desktop::run(manager, action == "--background", action == "--show-logs");
-            }
-            #[cfg(not(feature = "desktop"))]
-            bail!("请使用 desktop 特性构建，或传入 status");
-            #[cfg(feature = "desktop")]
-            return Ok(());
-        }
-        "status" => {}
-        "logs" => {
-            manager.load_logs()?;
-            println!("{}", serde_json::to_string_pretty(&manager.logs)?);
-            return Ok(());
-        }
-        "clear-logs" => manager.clear_logs()?,
-        "logging" => {
-            let logging = match args.next().and_then(|s| s.into_string().ok()).as_deref() {
-                Some("on") => true,
-                Some("off") => false,
-                _ => bail!("用法 logging on|off"),
-            };
-            manager.save_settings(Settings {
-                logging,
-                ..manager.settings.clone()
-            })?;
-        }
-        "adapters" => {
-            let mode = args.next().context("请指定 smart 或 manual")?;
-            let ids = args
-                .map(|v| v.into_string().map_err(|_| anyhow::anyhow!("无效网卡标识")))
-                .collect::<Result<Vec<_>>>()?;
-            let policy = match mode.to_str() {
-                Some("smart") if ids.is_empty() => Policy::Smart,
-                Some("manual") => Policy::Manual(ids),
-                _ => bail!("用法 adapters smart 或 adapters manual ID..."),
-            };
-            manager.save_policy(policy)?;
-        }
-        "takeover" | "undo" => {
-            ensure!(
-                args.next().as_deref() == Some(std::ffi::OsStr::new("--confirm")),
-                "请先核对 status，再附加 --confirm 确认"
-            );
-            if action == "undo" {
-                manager.undo()?
-            } else {
-                manager.takeover()?
-            }
-        }
-        "enable" | "disable" => manager.set_enabled(action == "enable")?,
-        "shutdown" => return manager.shutdown(),
-        "export" => {
-            println!("{}", serde_json::to_string_pretty(&manager.config)?);
-            return Ok(());
-        }
-        "import" => manager.save(serde_json::from_slice(&std::fs::read(
-            args.next().context("缺少 JSON 路径")?,
-        )?)?)?,
-        _ => bail!("未知命令，使用 --help 查看用法"),
-    }
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&serde_json::json!({
-            "settings":manager.settings,"stats":manager.stats,
-            "managed":manager.managed,"enabled":manager.enabled,"sandbox":manager.sandbox,"network":manager.network,
-            "policy":manager.policy, "adapters":manager.adapters, "targets":manager.targets,
-        "listeners":manager.listeners,"active":manager.config.profiles[manager.config.active].name,
-            "rules":manager.config.profiles[manager.config.active].rules.len(),"errors":manager.report.errors,
-            "baseline":manager.baseline
-        }))?
+    let manager = Manager::open(sandbox)?;
+    manager.event(
+        "信息",
+        "桌面",
+        if action == "--show-logs" {
+            "已打开日志窗口"
+        } else if manager.sandbox {
+            "已打开沙箱"
+        } else {
+            "已启动 Hosts Manager"
+        },
     );
+    if manager.enabled {
+        manager.event(
+            "信息",
+            "服务",
+            format!(
+                "已连接本地 DNS · {}",
+                manager
+                    .listeners
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ),
+        );
+        manager.event("信息", "上游", manager.upstream_summary());
+    } else if manager.network.starts_with("暂不可接管") {
+        manager.event("警告", "网卡", &manager.network);
+    }
+    crate::desktop::run(manager, action == "--background", action == "--show-logs");
     Ok(())
 }
