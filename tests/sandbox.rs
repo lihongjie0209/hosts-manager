@@ -136,3 +136,50 @@ fn adapter_policy_is_global_and_never_changes_in_a_profile_switch() {
     run(dir, &["undo", "--confirm"]);
     cli(dir, &["shutdown"], true);
 }
+
+#[test]
+fn query_logging_is_opt_in_and_counters_are_independent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    fs::write(dir.join("hosts"), "192.0.2.5 first.test second.test\n").unwrap();
+    let preview = run(dir, &["status"]);
+    assert_eq!(preview["settings"]["logging"], false);
+    cli(dir, &["logging", "invalid"], false);
+    let active = run(dir, &["takeover", "--confirm"]);
+    let addr = active["listeners"][0].as_str().unwrap().parse().unwrap();
+    assert_eq!(active["stats"]["queries"], 0);
+    assert_eq!(query(addr, "first.test"), ["192.0.2.5"]);
+    assert_eq!(run(dir, &["logs"]), json!([]));
+    let enabled = run(dir, &["logging", "on"]);
+    assert_eq!(enabled["settings"]["logging"], true);
+    assert_eq!(enabled["stats"]["queries"], 1);
+    for key in ["rx_bytes", "tx_bytes"] {
+        assert!(enabled["stats"][key].as_u64().unwrap() > 0);
+    }
+    assert_eq!(query(addr, "first.test"), ["192.0.2.5"]);
+    assert_eq!(query(addr, "second.test"), ["192.0.2.5"]);
+    let logs = run(dir, &["logs"]);
+    assert_eq!(logs.as_array().unwrap().len(), 2);
+    assert_eq!(logs[0]["domain"], "second.test");
+    assert_eq!(logs[1]["domain"], "first.test");
+    assert_eq!(logs[0]["profile"], active["active"]);
+    assert_eq!(logs[0]["qtype"], "A");
+    assert_eq!(logs[0]["source"], "本地规则");
+    assert!(logs[0]["result"].as_str().unwrap().contains("192.0.2.5"));
+    let cleared = run(dir, &["clear-logs"]);
+    assert_eq!(cleared["settings"]["logging"], true);
+    assert_eq!(cleared["stats"]["queries"], 3);
+    assert_eq!(run(dir, &["logs"]), json!([]));
+    assert_eq!(query(addr, "first.test"), ["192.0.2.5"]);
+    assert_eq!(run(dir, &["logs"]).as_array().unwrap().len(), 1);
+    let disabled = run(dir, &["logging", "off"]);
+    assert_eq!(disabled["settings"]["logging"], false);
+    assert_eq!(query(addr, "second.test"), ["192.0.2.5"]);
+    assert_eq!(run(dir, &["logs"]), json!([]));
+    // Re-enable to verify the backend discarded history, not just the CLI view.
+    let again = run(dir, &["logging", "on"]);
+    assert_eq!(again["stats"]["queries"], 5);
+    assert_eq!(run(dir, &["logs"]), json!([]));
+    run(dir, &["undo", "--confirm"]);
+    cli(dir, &["shutdown"], true);
+}
