@@ -363,7 +363,7 @@ impl Desktop {
             self.editor = cx.new(|cx| {
                 TextareaState::new(w, cx)
                     .rows(8)
-                    .placeholder("127.0.0.1    *.dev.test    # 本地开发")
+                    .placeholder("127.0.0.1    *.dev.test    # 本地开发\ndns://10.0.0.1,dns://10.0.0.2    *.corp.test")
                     .default_value(text)
             });
         }

@@ -123,8 +123,11 @@ fn is_probe(domain: &str) -> bool {
 
 enum Source {
     Local,
-    Upstream(SocketAddr),
-    Failed(SocketAddr, anyhow::Error),
+    Upstream {
+        addr: SocketAddr,
+        routed: bool,
+        error: Option<anyhow::Error>,
+    },
     NoUpstream,
     Unsupported,
 }
@@ -133,13 +136,22 @@ fn summarize(reply: &Message, source: Source) -> (String, String) {
     let mut result = format!("{:?}", reply.response_code()).to_ascii_uppercase();
     let origin = match source {
         Source::Local => "本地规则".to_owned(),
-        Source::Upstream(addr) => addr.to_string(),
-        Source::Failed(addr, error) => {
-            result.push_str(&format!(
-                " · {}",
-                error.to_string().chars().take(160).collect::<String>()
-            ));
-            addr.to_string()
+        Source::Upstream {
+            addr,
+            routed,
+            error,
+        } => {
+            if let Some(error) = error {
+                result.push_str(&format!(
+                    " · {}",
+                    error.to_string().chars().take(160).collect::<String>()
+                ));
+            }
+            if routed {
+                format!("分流 · {addr}")
+            } else {
+                addr.to_string()
+            }
         }
         Source::NoUpstream => "未配置上游".to_owned(),
         Source::Unsupported => "不支持的请求".to_owned(),
@@ -178,7 +190,15 @@ struct Snapshot {
 
 impl Snapshot {
     fn new(addrs: &[SocketAddr], profile: &Profile, upstreams: Vec<SocketAddr>) -> Result<Self> {
-        for addr in &upstreams {
+        let routes = profile
+            .rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .flat_map(|rule| match &rule.target {
+                crate::Target::Dns(pool) => pool.as_slice(),
+                crate::Target::Ip(_) => &[],
+            });
+        for addr in upstreams.iter().chain(routes) {
             let ip = addr.ip().to_canonical();
             ensure!(
                 addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast(),
@@ -262,22 +282,32 @@ impl Snapshot {
         let mut source = Source::Local;
         if ips.is_empty() {
             source = Source::NoUpstream;
+            // Select one pool before retrying. A failed private route must
+            // never leak the query to the profile or global resolver.
+            let route = self.index.route(domain);
+            let routed = !route.is_empty();
+            let pool = if routed { route } else { &self.upstreams };
             // Preserve the original wire representation, including EDNS options.
             let deadline = Instant::now() + Duration::from_secs(3);
-            for &upstream in &self.upstreams {
+            for &upstream in pool {
                 if Instant::now() >= deadline {
                     break;
                 }
                 let end = deadline.min(Instant::now() + ATTEMPT);
+                let origin = |error| Source::Upstream {
+                    addr: upstream,
+                    routed,
+                    error,
+                };
                 match forward(upstream, raw, request, tcp, end) {
                     Ok((bytes, answer)) => {
                         if bytes.len() <= limit {
-                            return Ok((bytes, answer, Source::Upstream(upstream)));
+                            return Ok((bytes, answer, origin(None)));
                         }
                         let truncated = reply.truncate();
-                        return Ok((truncated.to_vec()?, truncated, Source::Upstream(upstream)));
+                        return Ok((truncated.to_vec()?, truncated, origin(None)));
                     }
-                    Err(error) => source = Source::Failed(upstream, error),
+                    Err(error) => source = origin(Some(error)),
                 }
             }
             reply.set_response_code(ResponseCode::ServFail);
@@ -380,6 +410,47 @@ fn forward(
     let reply = check(&bytes)?;
     ensure!(!reply.truncated(), "truncated TCP response");
     Ok((bytes, reply))
+}
+
+/// Detect synthetic DNS answers without using the system resolver, user rules
+/// or query logs. A fixed sinkhole or an ambiguous response is insufficient.
+#[cfg(any(windows, test))]
+pub(crate) fn probe_fake_ip(addr: SocketAddr) -> bool {
+    use hickory_proto::{op::Query, rr::Name};
+    let ip = addr.ip().to_canonical();
+    if addr.port() == 0
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip == std::net::Ipv4Addr::BROADCAST
+    {
+        return false;
+    }
+    let deadline = Instant::now() + ATTEMPT;
+    let probe = |nonce: u64| {
+        let name = Name::from_ascii(format!("hm-{nonce:016x}.test.")).ok()?;
+        let mut q = Message::new();
+        q.set_id(rand::random())
+            .set_recursion_desired(true)
+            .add_query(Query::query(name.clone(), RecordType::A));
+        let end = deadline.min(Instant::now() + ATTEMPT / 2);
+        let (_, reply) = forward(addr, &q.to_vec().ok()?, &q, false, end).ok()?;
+        let [answer] = reply.answers() else {
+            return None;
+        };
+        if reply.response_code() != ResponseCode::NoError
+            || answer.name() != &name
+            || answer.dns_class() != DNSClass::IN
+        {
+            return None;
+        }
+        match answer.data() {
+            RData::A(A(ip)) if matches!(ip.octets(), [198, 18 | 19, _, _]) => Some(*ip),
+            _ => None,
+        }
+    };
+    let [a, b] = rand::random::<[u64; 2]>();
+    let second = if b == a { b ^ 1 } else { b };
+    matches!((probe(a),probe(second)), (Some(x),Some(y)) if x != y)
 }
 
 // Probe the root NS set, so no user domain is sent during activation.
@@ -658,10 +729,106 @@ mod tests {
     }
 
     #[test]
+    fn udp_routes_respect_local_overrides_and_never_fall_back_to_default() {
+        let local = ["127.0.0.1:0".parse().unwrap()];
+        let fallback_logs = QueryLogs::default();
+        let fallback = Server::start_with_logs(
+            &local,
+            profile("192.0.2.1 *.dev.test"),
+            vec![],
+            fallback_logs.clone(),
+        )
+        .unwrap();
+        let private_logs = QueryLogs::default();
+        let private = Server::start_with_logs(
+            &local,
+            profile("192.0.2.2 *.dev.test"),
+            vec![],
+            private_logs.clone(),
+        )
+        .unwrap();
+        let mut p = profile(&format!(
+            "192.0.2.3 one.dev.test\ndns://{} *.dev.test",
+            private.addrs()[0]
+        ));
+        assert_eq!(p.rules.len(), 2);
+        let logs = QueryLogs::default();
+        logs.set_enabled(true);
+        let default = fallback.addrs().to_vec();
+        let proxy =
+            Server::start_with_logs(&local, p.clone(), default.clone(), logs.clone()).unwrap();
+        let addr = proxy.addrs()[0];
+        let answer = || {
+            ask(addr, RecordType::A, false).answers()[0]
+                .data()
+                .to_string()
+        };
+        assert_eq!(answer(), "192.0.2.3");
+        assert_eq!(private_logs.counters().0, 0);
+        p.rules.remove(0);
+        proxy.update(p.clone(), default.clone()).unwrap();
+        assert_eq!(answer(), "192.0.2.2");
+        let expected = format!("分流 · {}", private.addrs()[0]);
+        assert_eq!(logs.list()[0].source, expected);
+        private.update(profile(""), vec![]).unwrap();
+        assert_eq!(
+            ask(addr, RecordType::A, false).response_code(),
+            ResponseCode::ServFail
+        );
+        assert_eq!(logs.list()[0].source, expected);
+        assert_eq!(private_logs.counters().0, 2);
+        assert_eq!(fallback_logs.counters().0, 0);
+        let mut looping = p.clone();
+        looping.rules[0].target = crate::Target::Dns(vec![addr]);
+        assert!(proxy.update(looping, default.clone()).is_err());
+        p.rules[0].domain = "*.other.test".into();
+        proxy.update(p, default.clone()).unwrap();
+        assert_eq!(answer(), "192.0.2.1");
+        assert_eq!(logs.list()[0].source, default[0].to_string());
+        assert_eq!(fallback_logs.counters().0, 1);
+    }
+
+    #[test]
+    fn detects_only_distinct_synthetic_answers_for_random_test_names() {
+        for (ips, expected) in [
+            (["198.18.0.1", "198.19.255.254"], true),
+            (["198.18.0.1", "198.18.0.1"], false),
+            (["198.18.0.1", "198.20.0.1"], false),
+            (["192.0.2.1", "192.0.2.2"], false),
+        ] {
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let addr = udp.local_addr().unwrap();
+            let upstream = thread::spawn(move || {
+                let mut buf = [0; 512];
+                let mut previous = None;
+                for ip in ips {
+                    let (len, peer) = udp.recv_from(&mut buf).unwrap();
+                    let mut msg = Message::from_vec(&buf[..len]).unwrap();
+                    let query = msg.query().unwrap();
+                    assert_eq!(query.query_type(), RecordType::A);
+                    let name = query.name().clone();
+                    assert!(is_probe(name.to_ascii().trim_end_matches('.')));
+                    assert_ne!(previous.replace(name.clone()), Some(name.clone()));
+                    msg.set_message_type(MessageType::Response)
+                        .add_answer(Record::from_rdata(
+                            name,
+                            5,
+                            RData::A(A(ip.parse().unwrap())),
+                        ));
+                    udp.send_to(&msg.to_vec().unwrap(), peer).unwrap();
+                }
+            });
+            let detected = probe_fake_ip(addr);
+            upstream.join().unwrap();
+            assert_eq!(detected, expected);
+        }
+    }
+
+    #[test]
     fn reject_wrong_id_then_retry_truncated_response_over_tcp() {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (udp, tcp) = bind_pair("127.0.0.1:0".parse().unwrap()).unwrap();
         let bad = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let tcp = TcpListener::bind(udp.local_addr().unwrap()).unwrap();
         let pool = vec![bad.local_addr().unwrap(), udp.local_addr().unwrap()];
         let upstream = thread::spawn(move || {
             let mut raw = [0; 512];

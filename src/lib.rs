@@ -1,12 +1,22 @@
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum Target {
+    Ip(IpAddr),
+    Dns(Vec<SocketAddr>),
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Rule {
     pub enabled: bool,
     pub domain: String,
-    pub ip: IpAddr,
+    #[serde(flatten)]
+    pub target: Target,
     pub comment: String,
 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub name: String,
@@ -88,3 +98,6 @@ impl Stats {
         self.last = Some(now);
     }
 }
+
+#[cfg(windows)]
+mod network_watch;

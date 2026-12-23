@@ -335,7 +335,7 @@ impl Desktop {
             .filter(|(_, r)| {
                 query.is_empty()
                     || r.domain.to_lowercase().contains(&query)
-                    || r.ip.to_string().contains(&query)
+                    || fields::format_target(&r.target).contains(&query)
                     || r.comment.to_lowercase().contains(&query)
             })
             .map(|(i, _)| i)
@@ -351,7 +351,7 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(grow().child("域名"))
-            .child(div().w(px(186.)).child("IP 地址"))
+            .child(div().w(px(226.)).child("固定 IP / DNS 上游"))
             .child(div().w(px(132.)).child("备注"))
             .child(div().w(px(56.)).text_center().child(if m.managed {
                 "启用"
@@ -378,7 +378,7 @@ impl Desktop {
                         .child(if !query.is_empty() {
                             "没有包含该关键词的规则"
                         } else if m.managed {
-                            "点击「编辑配置」添加第一条映射"
+                            "点击「编辑配置」添加第一条规则"
                         } else {
                             "没有可导入的自定义映射"
                         }),
@@ -421,7 +421,7 @@ impl Desktop {
                     row()
                         .text_color(rgb(MUTED))
                         .child(Icon::new(IconName::Globe).small())
-                        .child(grow().truncate().child(upstream)),
+                        .child(grow().truncate().child(upstream.clone())),
                 )
             })
             .child(
@@ -441,24 +441,22 @@ impl Desktop {
                     ),
             )
             .when(
-                query.contains('.')
-                    && !query.contains('*')
+                !query.is_empty()
+                    && !query.contains(['*', '/', ',', ':'])
+                    && !query.contains(char::is_whitespace)
                     && query.parse::<std::net::IpAddr>().is_err(),
                 |e| {
-                    let addresses = crate::rules::lookup(p, &query);
-                    let text = if addresses.is_empty() {
-                        "本地试算未命中启用的规则，未发送 DNS 请求。".to_owned()
-                    } else {
-                        format!(
-                            "本地试算命中   {}",
-                            addresses
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
-                    e.child(hint(text).text_color(rgb(BLUE)).truncate())
+                    let text = fields::preview(p, &query, &upstream);
+                    e.child(
+                        hint(text.clone())
+                            .id("preview")
+                            .text_color(rgb(BLUE))
+                            .truncate()
+                            .tooltip(move |w, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(text.clone())
+                                    .build(w, cx)
+                            }),
+                    )
                 },
             )
             .child(table)
@@ -467,7 +465,8 @@ impl Desktop {
     fn rule_row(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let m = self.manager.as_ref()?;
         let r = m.config.profiles[self.selected].rules.get(index)?;
-        let details = format!("{}\n{}\n{}", r.domain, r.ip, r.comment);
+        let target = fields::format_target(&r.target);
+        let details = format!("{}\n{}\n{}", r.domain, target, r.comment);
         let cell = if m.managed {
             row().justify_center().child(
                 Switch::new(("rule", index))
@@ -510,10 +509,13 @@ impl Desktop {
                 .child(grow().truncate().child(r.domain.clone()))
                 .child(
                     mono()
-                        .w(px(186.))
+                        .w(px(226.))
                         .truncate()
                         .text_size(px(13.))
-                        .child(r.ip.to_string()),
+                        .when(matches!(&r.target, crate::Target::Dns(_)), |e| {
+                            e.text_color(rgb(BLUE))
+                        })
+                        .child(target),
                 )
                 .child(hint(r.comment.clone()).w(px(132.)).truncate())
                 .child(cell.w(px(56.))),
@@ -610,8 +612,11 @@ impl Desktop {
                         body=body.child(label("本地 DNS 监听地址")).child(hint(addresses));
                     }
                 }else{
-                    let help="每行一条，例如 127.0.0.1 *.dev.test # 备注。通配符只匹配子域名，行首加 ! 暂停规则。";
+                    let help="每行一条，行首加 ! 暂停，行尾用 # 写备注。精确域名优先，其次是最具体的通配符，最后使用默认上游。";
                     body=body.child(label("解析规则")).child(hint(help))
+                        .child(col().px_3().py_2().rounded_lg().bg(rgb(SOFT)).text_size(px(13.)).flex_none()
+                            .child(mono().child("127.0.0.1 app.dev.test # 固定地址"))
+                            .child(mono().child("dns://10.0.0.1,dns://10.0.0.2 *.corp.test # DNS 转发")))
                         .child(Textarea::new(&self.editor).min_h(px(172.)).h_full());
                 }
             }

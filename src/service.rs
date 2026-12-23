@@ -73,14 +73,14 @@ pub struct View {
 }
 
 pub fn import(original: &str, baseline: &str) -> rules::Report {
-    let mut report = rules::parse(original);
-    let base = rules::parse(baseline);
+    let mut report = rules::parse_hosts(original);
+    let base = rules::parse_hosts(baseline);
     for i in (0..report.rules.len()).rev() {
         let r = &report.rules[i];
         if base
             .rules
             .iter()
-            .any(|b| b.ip == r.ip && b.domain == r.domain)
+            .any(|b| b.target == r.target && b.domain == r.domain)
         {
             report.rules.remove(i);
             report.source_lines.remove(i);
@@ -352,7 +352,7 @@ impl Service {
         profile.rules.push(crate::Rule {
             enabled: true,
             domain: probe.clone(),
-            ip: "192.0.2.41".parse()?,
+            target: crate::Target::Ip("192.0.2.41".parse()?),
             comment: String::new(),
         });
         self.logs.set_enabled(state.logging);
