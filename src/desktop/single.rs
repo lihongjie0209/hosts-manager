@@ -221,6 +221,11 @@ impl Desktop {
         };
         let mut body = col()
             .id("single-body")
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(0xffffff))
+            .p_4()
+            .rounded_lg()
             .overflow_y_scroll()
             .flex_1()
             .min_h_0();

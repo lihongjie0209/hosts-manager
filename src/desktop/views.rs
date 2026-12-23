@@ -493,35 +493,37 @@ impl Desktop {
                     m.config.profiles[self.selected].name
                 ))
             }
-            Page::Edit | Page::Create | Page::Global => {
-                let global = self.page == Page::Global;
-                if !global {
-                    let fixed=self.page==Page::Edit && self.selected==0;
-                    body=body.child(label("配置名称")).child(Input::new(&self.name).readonly(fixed));
-                }
-                let dns_hint=if global && m.sandbox {
+            Page::Global => {
+                let dns_hint = if m.sandbox {
                     "沙箱没有默认上游。多个地址用逗号分隔，例如 192.0.2.1, 192.0.2.2:53"
-                } else if global {
-                    "留空自动获取。多个地址用逗号分隔，例如 192.0.2.1, [2001:db8::1]:53"
                 } else {
-                    "留空继承全局。多个地址用逗号分隔，例如 192.0.2.1, 192.0.2.2:53"
+                    "留空自动获取。多个地址用逗号分隔，例如 192.0.2.1, [2001:db8::1]:53"
                 };
-                body=body.child(label(if global{"上游地址"}else{"独立上游 DNS"}))
-                    .child(Input::new(&self.dns)).child(hint(dns_hint));
-                if global {
-                    body=body.child(label("当前网络")).child(hint(m.network.clone()));
-                    if !m.listeners.is_empty()&&!self.offline {
-                        let addresses=m.listeners.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-                        body=body.child(label("本地 DNS 监听地址")).child(hint(addresses));
-                    }
-                }else{
-                    let help="每行一条，行首加 ! 暂停，行尾用 # 写备注。精确域名优先，其次是最具体的通配符，最后使用默认上游。";
-                    body=body.child(label("解析规则")).child(hint(help))
-                        .child(col().px_3().py_2().rounded_lg().bg(rgb(SOFT)).text_size(px(13.)).flex_none()
-                            .child(mono().child("127.0.0.1 app.dev.test # 固定地址"))
-                            .child(mono().child("dns://10.0.0.1,dns://10.0.0.2 *.corp.test # DNS 转发")))
-                        .child(Textarea::new(&self.editor).min_h(px(172.)).h_full());
+                body = body
+                    .child(label("上游地址"))
+                    .child(Input::new(&self.dns))
+                    .child(hint(dns_hint))
+                    .child(label("当前网络"))
+                    .child(hint(m.network.clone()));
+                if !m.listeners.is_empty() && !self.offline {
+                    let addresses = m.listeners.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
+                    body = body.child(label("本地 DNS 监听地址")).child(hint(addresses));
                 }
+            }
+            Page::Edit | Page::Create => {
+                let fixed = self.page == Page::Edit && self.selected == 0;
+                body = body
+                    .child(row().gap_4().flex_none()
+                        .child(col().w(px(212.)).gap_2()
+                            .child(label("配置名称"))
+                            .child(Input::new(&self.name).readonly(fixed)))
+                        .child(col().flex_1().min_w_0().gap_2()
+                            .child(row().child(label("独立上游 DNS")).child(hint("留空继承全局，多个地址用逗号分隔")))
+                            .child(Input::new(&self.dns))))
+                    .child(row().flex_none().child(label("解析规则"))
+                        .child(hint("每行一条，行首加 ! 暂停，行尾用 # 写备注。")))
+                    .child(Textarea::new(&self.editor).flex_1().min_h(px(116.)))
+                    .child(hint("精确域名优先，其次匹配最长通配后缀。用 dns:// 指定转发上游。"));
             }
             Page::Rules | Page::Logs | Page::SystemLogs | Page::Single => unreachable!(),
         }
