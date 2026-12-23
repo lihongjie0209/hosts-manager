@@ -27,21 +27,42 @@ pub struct Tray {
     hwnd: isize,
     events: Receiver<Event>,
     worker: Option<JoinHandle<()>>,
+    notifications: mpsc::SyncSender<Balloon>,
 }
 
 const NOTIFY: u32 = WM_APP + 1;
 const STATUS: u32 = WM_APP + 2;
 const STOP: u32 = WM_APP + 3;
+const BALLOON: u32 = WM_APP + 4;
 const RETRY: usize = 1;
+
+struct Balloon {
+    title: [u16; 64],
+    body: [u16; 256],
+}
+
+// Reserve the final NUL and never split a UTF-16 surrogate pair.
+fn wide<const N: usize>(text: &str) -> [u16; N] {
+    let mut out = [0; N];
+    let mut used = 0;
+    for ch in text.chars() {
+        if ch == '\0' || used + ch.len_utf16() >= N {
+            break;
+        }
+        used += ch.encode_utf16(&mut out[used..]).len();
+    }
+    out
+}
 
 impl Tray {
     pub fn start() -> Result<Self> {
         let (sender, events) = mpsc::channel();
         let (ready, startup) = mpsc::channel();
+        let (notifications, balloons) = mpsc::sync_channel(8);
         let worker = thread::Builder::new()
             .name("hosts-tray".into())
             .spawn(move || {
-                if let Err(e) = run(sender, &ready) {
+                if let Err(e) = run(sender, balloons, &ready) {
                     let _ = ready.send(Err(e));
                 }
             })?;
@@ -50,11 +71,26 @@ impl Tray {
             hwnd,
             events,
             worker: Some(worker),
+            notifications,
         })
     }
 
     pub fn poll(&self) -> Option<Event> {
         self.events.try_recv().ok()
+    }
+
+    pub fn notify(&self, title: &str, body: &str) {
+        // Keep ownership in a bounded channel. Even a forged window message
+        // can only wake the receiver, never supply an address to dereference.
+        let balloon = Balloon {
+            title: wide(title),
+            body: wide(body),
+        };
+        if self.notifications.try_send(balloon).is_ok() {
+            unsafe {
+                PostMessageW(self.hwnd as HWND, BALLOON, 0, 0);
+            }
+        }
     }
 
     pub fn update(&self, managed: bool, enabled: bool) {
@@ -85,6 +121,7 @@ impl Drop for Tray {
 
 struct State {
     events: Sender<Event>,
+    balloons: Receiver<Balloon>,
     taskbar_created: u32,
     status: Cell<(bool, bool)>,
     icons: [HICON; 2],
@@ -103,10 +140,6 @@ impl State {
             (_, false) => "Hosts Manager · 已暂停",
             (_, true) => "Hosts Manager · 已开启",
         };
-        let mut tip = [0; 128];
-        for (slot, ch) in tip.iter_mut().zip(text.encode_utf16()) {
-            *slot = ch;
-        }
         let icon = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -114,10 +147,28 @@ impl State {
             uFlags: NIF_MESSAGE | NIF_TIP | NIF_ICON,
             uCallbackMessage: NOTIFY,
             hIcon: self.icons[enabled as usize],
-            szTip: tip,
+            szTip: wide(text),
             ..Default::default()
         };
         unsafe { Shell_NotifyIconW(action, &icon) != 0 }
+    }
+
+    fn show_balloon(&self, hwnd: HWND) {
+        if let Ok(balloon) = self.balloons.try_recv() {
+            let data = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: hwnd,
+                uID: 1,
+                uFlags: NIF_INFO,
+                szInfoTitle: balloon.title,
+                szInfo: balloon.body,
+                dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+                ..Default::default()
+            };
+            unsafe {
+                Shell_NotifyIconW(NIM_MODIFY, &data);
+            }
+        }
     }
 
     fn refresh(&self, hwnd: HWND) {
@@ -185,12 +236,13 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, wp: WPARAM, lp: LP
         if let Some(state) = cell.get() {
             match message {
                 NOTIFY if wp == 1 => match lp as u32 {
-                    WM_LBUTTONUP => {
+                    WM_LBUTTONUP | NIN_BALLOONUSERCLICK => {
                         let _ = state.events.send(Event::Show);
                     }
                     WM_RBUTTONUP => state.menu(hwnd),
                     _ => {}
                 },
+                BALLOON => state.show_balloon(hwnd),
                 STATUS => {
                     let next = (wp != 0, lp != 0);
                     if state.status.replace(next) != next {
@@ -252,7 +304,11 @@ fn icon(active: bool) -> HICON {
     }
 }
 
-fn run(events: Sender<Event>, ready: &Sender<Result<isize>>) -> Result<()> {
+fn run(
+    events: Sender<Event>,
+    balloons: Receiver<Balloon>,
+    ready: &Sender<Result<isize>>,
+) -> Result<()> {
     let instance = unsafe { GetModuleHandleW(null()) };
     let class = WNDCLASSW {
         hInstance: instance,
@@ -290,6 +346,7 @@ fn run(events: Sender<Event>, ready: &Sender<Result<isize>>) -> Result<()> {
         );
         let state = cell.get_or_init(|| State {
             events,
+            balloons,
             taskbar_created,
             status: Cell::new((false, false)),
             icons,
@@ -322,4 +379,16 @@ fn run(events: Sender<Event>, ready: &Sender<Result<isize>>) -> Result<()> {
         UnregisterClassW(class.lpszClassName, instance);
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_on_complete_characters() {
+        assert_eq!(wide::<4>("中🚀多"), [0x4e2d, 0xd83d, 0xde80, 0]);
+        assert_eq!(wide::<3>("中🚀"), [0x4e2d, 0, 0]);
+        assert_eq!(wide::<3>("a\0b"), [97, 0, 0]);
+    }
 }
