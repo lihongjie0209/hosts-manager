@@ -35,6 +35,9 @@ fn agent_workflow() {
             .unwrap()
             .contains("profile create")
     );
+    assert_eq!(run(&["--version"]), env!("CARGO_PKG_VERSION"));
+    reject(&["update", "install"]);
+    reject(&["update", "install", "--confirm"]);
     assert!(!dir.join("hosts").exists());
     reject(&["takeover"]);
     assert!(run(&["hosts", "original"])["original"].is_string());
@@ -46,7 +49,10 @@ fn agent_workflow() {
     reject(&["adapters", "smart", "ignored"]);
     reject(&["profile", "create", "dev"]);
     reject(&["settings", "set", "autostart", "on"]);
+    assert_eq!(run(&["settings", "get"])["auto_update"], true);
+    run(&["settings", "set", "auto-update", "off"]);
     run(&["settings", "set", "tray", "off"]);
+    assert_eq!(run(&["settings", "get"])["auto_update"], false);
     assert_eq!(run(&["settings", "get"])["tray"], false);
     run(&["settings", "set", "logging", "on"]);
     run(&["takeover", "--confirm"]);

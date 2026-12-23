@@ -73,6 +73,24 @@ fn dispatch(opts: &mut Options, args: impl Iterator<Item = OsString>) -> Result<
         .collect::<Result<Vec<_>>>()?;
     let cmd = words.as_slice();
     match cmd {
+        ["--version" | "-V"] => return Ok(json!(crate::update::CURRENT)),
+        ["update", "check"] | ["update", "install", "--confirm"] => {
+            ensure!(opts.revision.is_none(), "更新不使用配置版本号");
+            let install = cmd[1] == "install";
+            ensure!(!install || sandbox.is_none(), "沙箱无法安装更新");
+            let latest = crate::update::check()?;
+            let available = crate::update::newer(&latest);
+            let backup = if install && available {
+                Some(crate::update::install(&latest)?)
+            } else {
+                None
+            };
+            return Ok(
+                json!({"current":crate::update::CURRENT,"latest":latest.to_string(),"available":available,
+                "installed":backup.is_some(),"restart_required":backup.is_some(),"backup":backup}),
+            );
+        }
+        ["update", ..] => bail!("请使用 update check 或 update install --confirm"),
         ["--skill"] => return Ok(json!(SKILL)),
         ["help" | "-h" | "--help", ..] | [_, "--help" | "-h"] => {
             return Ok(json!(SKILL.split("## 操作示例").next().unwrap_or(SKILL)));
@@ -216,6 +234,7 @@ fn settings(m: &mut Manager, key: &str, value: &str) -> Result<()> {
     let mut next = m.settings.clone();
     match key {
         "tray" => next.tray = value,
+        "auto-update" => next.auto_update = value,
         "logging" => next.logging = value,
         "autostart" => {
             ensure!(

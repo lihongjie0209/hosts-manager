@@ -38,6 +38,7 @@ mod ipc;
 mod manager;
 mod service;
 mod system_log;
+mod update;
 pub use manager::{Manager, entry};
 pub use system_log::SystemLog;
 #[cfg(feature = "desktop")]
@@ -55,6 +56,7 @@ pub struct Settings {
     pub tray: bool,
     pub autostart: bool,
     pub logging: bool,
+    pub auto_update: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -62,6 +64,7 @@ impl Default for Settings {
             tray: true,
             autostart: false,
             logging: false,
+            auto_update: true,
         }
     }
 }

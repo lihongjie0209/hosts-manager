@@ -1,6 +1,6 @@
 [package]
 name = "hosts-manager"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [features]
@@ -8,6 +8,9 @@ default = ["desktop"]
 desktop = ["dep:gpui-kit","dep:rust-embed","dep:chrono","dep:ksni","dep:objc2","dep:objc2-foundation","dep:objc2-app-kit"]
 
 [dependencies]
+semver = "1"
+sha2 = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "system-proxy"] }
 # Cross-compiled dev packages run without the build machine’s asset directory.
 rust-embed = {version="8",features=["debug-embed"],optional=true}
 chrono = { version = "0.4", optional = true }
@@ -27,10 +30,13 @@ hmac-sha256 = "1.1"
 debug = 0
 
 [target.'cfg(windows)'.dependencies]
+zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
 windows-sys = {version="0.61", features=["Win32_NetworkManagement_IpHelper","Win32_NetworkManagement_Ndis","Win32_Networking_WinSock","Win32_System_Registry","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_System_LibraryLoader","Win32_Storage_FileSystem","Win32_UI_Shell","Win32_System_Console","Win32_System_SystemInformation"]}
 
 [target.'cfg(unix)'.dependencies]
 libc="0.2"
+tar = "0.4"
+flate2 = "1"
 
 [target.'cfg(target_os="linux")'.dependencies]
 ksni = {version="=0.3.7",default-features=false,features=["blocking","async-io"],optional=true}

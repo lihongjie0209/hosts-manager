@@ -99,6 +99,10 @@ impl Desktop {
     }
 
     pub(super) fn can_close(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if matches!(self.update, UpdateState::Installing) {
+            self.report_error("正在安装更新，请稍后关闭窗口。".into(), cx);
+            return false;
+        }
         if self.manager.is_none() {
             return false;
         }

@@ -20,13 +20,18 @@ rule enable NAME INDEX | rule disable NAME INDEX | rule delete NAME INDEX --conf
 lookup NAME DOMAIN             仅本地试算，不发起查询
 upstream get | upstream set global ADDRESS [ADDRESS ...] | upstream clear global
 upstream set profile NAME ADDRESS [ADDRESS ...] | upstream clear profile NAME
-settings get | settings set tray|autostart|logging on|off
+settings get | settings set tray|autostart|logging|auto-update on|off
+--version                      当前程序版本
+update check                   查询 GitHub 最新稳定版，不启动 DNS 后台
+update install --confirm       校验、备份并原位安装新版，沙箱禁用
 logging on|off | logs | clear-logs | system-logs | clear-system-logs
 export | import FILE           整组 Profile 及全局上游的 JSON 导出、替换
 shutdown | recover             暂停并停止后台、离线恢复
 ```
 
 NAME 使用配置原名，带空格时加引号。INDEX 从 1 开始，以 rule list 返回的 index 为准。TARGET 为固定 IP 或以逗号分隔的 dns:// 地址。ADDRESS 为 IP 或 IP:端口，IPv6 带端口时用 [IPv6]:端口。端口默认为 53。
+
+更新命令不使用配置版本号。JSON 结果提供 current、latest、available、installed、restart_required 和 backup。只有发现更高版本且确认安装时才下载。安装后需完全退出再重新打开以切换后台，命令不会自行更改当前 DNS。自动检查开关仅控制主桌面和托盘定时检查。
 
 ## 操作示例
 

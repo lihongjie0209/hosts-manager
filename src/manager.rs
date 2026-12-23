@@ -89,7 +89,7 @@ impl Manager {
         self.system_logs.clear();
         Ok(())
     }
-    fn event(&self, level: &str, source: &str, message: impl AsRef<str>) {
+    pub(crate) fn event(&self, level: &str, source: &str, message: impl AsRef<str>) {
         self.history()
             .append(&[SystemLog::new(level, source, message)]);
     }
@@ -122,6 +122,7 @@ impl Manager {
         if file.try_exists()? {
             let saved: Settings = serde_json::from_slice(&std::fs::read(file)?)?;
             self.settings.tray = saved.tray;
+            self.settings.auto_update = saved.auto_update;
             if !self.managed {
                 self.settings.logging = saved.logging;
             }

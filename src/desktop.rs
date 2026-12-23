@@ -6,8 +6,10 @@ mod live;
 mod navigation;
 mod notices;
 mod single;
+mod updates;
 mod views;
 use crate::SystemLog;
+use updates::{UpdateState, Updater};
 
 use crate::{
     Config, Manager, Profile, QueryLog, Settings,
@@ -48,6 +50,8 @@ pub fn run(manager: Manager, background: bool, show_logs: bool, window_only: boo
             cx.spawn(async move |cx| {
                 use crate::tray::{Event, Tray};
                 use std::time::{Duration, Instant};
+                let updater = Updater::default();
+                let mut previous_update = UpdateState::Idle;
                 let mut hidden = Some(manager);
                 let mut visible: Option<(AnyWindowHandle, Entity<Desktop>)> = None;
                 let mut tray: Option<Tray> = None;
@@ -65,7 +69,26 @@ pub fn run(manager: Manager, background: bool, show_logs: bool, window_only: boo
                         }
                     }
                     let mut notice = None;
+                    let current = updater.state();
+                    let changed = current != previous_update;
                     let mut flags = |m: &Manager| {
+                        if m.settings.auto_update && !m.sandbox && !window_only {
+                            updater.start(true, None);
+                        }
+                        if changed {
+                            match &current {
+                                UpdateState::Available(v) => {
+                                    m.event("信息", "更新", format!("发现 v{v}，请在设置中安装"))
+                                }
+                                UpdateState::Installed(v) => m.event(
+                                    "信息",
+                                    "更新",
+                                    format!("已安装 v{v}，请完全退出后重新打开"),
+                                ),
+                                UpdateState::Failed(e) => m.event("警告", "更新", e),
+                                _ => {}
+                            }
+                        }
                         if !window_only {
                             notice = network.poll(notices::NetworkState::read(m), Instant::now());
                         }
@@ -78,6 +101,23 @@ pub fn run(manager: Manager, background: bool, show_logs: bool, window_only: boo
                         None => hidden.as_ref().map(&mut flags),
                     };
                     if let Some((requested, managed, enabled)) = state {
+                        if changed {
+                            if let Some((_, view)) = &visible {
+                                view.update(cx, |s, cx| {
+                                    s.update = current.clone();
+                                    cx.notify();
+                                });
+                            }
+                            if let Some(t) = &tray
+                                && let UpdateState::Available(v) = &current
+                            {
+                                t.notify(
+                                    "Hosts Manager 有新版本",
+                                    &format!("v{v} 已发布，请前往设置下载并安装。"),
+                                );
+                            }
+                            previous_update = current.clone();
+                        }
                         if last.map(|(t, _, _)| t) != Some(requested) {
                             tray = if requested {
                                 Tray::start()
@@ -128,7 +168,11 @@ pub fn run(manager: Manager, background: bool, show_logs: bool, window_only: boo
                         }
                         last = state;
                         let event = tray.as_ref().and_then(Tray::poll);
-                        if matches!(event, Some(Event::Quit | Event::Toggle))
+                        if matches!(event, Some(Event::Quit))
+                            && matches!(current, UpdateState::Installing)
+                        {
+                            error = Some("正在安装更新，请稍后退出。".into());
+                        } else if matches!(event, Some(Event::Quit | Event::Toggle))
                             && visible
                                 .as_ref()
                                 .is_some_and(|(_, view)| cx.update(|cx| view.read(cx).dirty(cx)))
@@ -200,7 +244,10 @@ pub fn run(manager: Manager, background: bool, show_logs: bool, window_only: boo
                                 cx.activate(true)
                             });
                         } else if let Some(m) = hidden.take() {
-                            match cx.update(|cx| open_window(m, show_logs, cx)).await {
+                            match cx
+                                .update(|cx| open_window(m, show_logs, updater.clone(), cx))
+                                .await
+                            {
                                 Ok(pair) => visible = Some(pair),
                                 Err(e) => {
                                     eprintln!("打开窗口失败，{e:#}");
@@ -241,6 +288,7 @@ pub fn run(manager: Manager, background: bool, show_logs: bool, window_only: boo
 pub(crate) fn open_window(
     manager: Manager,
     show_logs: bool,
+    updater: Updater,
     cx: &mut App,
 ) -> Task<Result<(AnyWindowHandle, Entity<Desktop>)>> {
     let bounds = Bounds::centered(None, size(px(1220.), px(760.)), cx);
@@ -256,7 +304,7 @@ pub(crate) fn open_window(
         ..Default::default()
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
-        let view = cx.new(|cx| Desktop::new(manager, window, cx));
+        let view = cx.new(|cx| Desktop::new(manager, updater, window, cx));
         if show_logs {
             view.update(cx, |s, cx| s.open(Page::SystemLogs, window, cx));
         }
@@ -297,6 +345,8 @@ enum RuleFilter {
 }
 
 pub(crate) struct Desktop {
+    update: UpdateState,
+    updater: Updater,
     _shortcuts: Subscription,
     filter: RuleFilter,
     rule_scroll: UniformListScrollHandle,
@@ -332,7 +382,7 @@ impl Desktop {
         cx.notify();
     }
 
-    fn new(manager: Manager, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(manager: Manager, updater: Updater, w: &mut Window, cx: &mut Context<Self>) -> Self {
         // The workspace may have no focused child after saving or dismissing the inspector.
         let id = w.window_handle().window_id();
         let view = cx.weak_entity();
@@ -396,6 +446,8 @@ impl Desktop {
         .detach();
         Self {
             page: Page::Rules,
+            update: updater.state(),
+            updater,
             _shortcuts: shortcuts,
             filter: RuleFilter::All,
             rule_scroll: Default::default(),
