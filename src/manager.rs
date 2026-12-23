@@ -1,10 +1,11 @@
 use crate::{
-    Config, QueryLog, Settings, Stats,
+    Config, QueryLog, Settings, Stats, SystemLog,
     files::Paths,
     ipc,
     platform::{self, Adapter, Network, Policy},
     rules,
     service::{self, Action, Request, Service, View},
+    system_log::History,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -21,6 +22,7 @@ pub struct Manager {
     pub settings: Settings,
     pub stats: Stats,
     pub logs: Vec<QueryLog>,
+    pub system_logs: Vec<SystemLog>,
     pub managed: bool,
     pub enabled: bool,
     pub sandbox: bool,
@@ -36,6 +38,10 @@ pub struct Manager {
     dir: PathBuf,
 }
 
+fn on_off(value: bool) -> &'static str {
+    if value { "开启" } else { "关闭" }
+}
+
 impl Manager {
     fn new(dir: PathBuf, sandbox: bool, v: View) -> Self {
         let report = service::import(&v.original, &v.baseline);
@@ -48,6 +54,7 @@ impl Manager {
             },
             stats,
             logs: vec![],
+            system_logs: vec![],
             dir,
             sandbox,
             report,
@@ -63,6 +70,39 @@ impl Manager {
             network: v.network.summary,
             listeners: v.listeners,
         }
+    }
+    fn history(&self) -> History {
+        History::new(&self.dir, self.sandbox)
+    }
+    pub fn load_system_logs(&mut self) -> Result<()> {
+        self.system_logs = self.history().read()?;
+        Ok(())
+    }
+    pub fn clear_system_logs(&mut self) -> Result<()> {
+        self.history().clear()?;
+        self.system_logs.clear();
+        Ok(())
+    }
+    fn event(&self, level: &str, source: &str, message: impl AsRef<str>) {
+        self.history()
+            .append(&[SystemLog::new(level, source, message)]);
+    }
+    fn upstream_summary(&self) -> String {
+        let profile = &self.config.profiles[self.config.active];
+        let (mode, pool) = if !profile.upstreams.is_empty() {
+            ("当前配置", &profile.upstreams)
+        } else if !self.config.upstreams.is_empty() {
+            ("全局", &self.config.upstreams)
+        } else {
+            return format!("自动读取网卡 DNS · {}", self.network);
+        };
+        format!(
+            "{mode}上游 · {}",
+            pool.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" → ")
+        )
     }
     fn settings_path(&self) -> PathBuf {
         self.dir.join(if self.sandbox {
@@ -106,6 +146,16 @@ impl Manager {
             return Err(e);
         }
         self.settings = next;
+        self.event(
+            "信息",
+            "设置",
+            format!(
+                "已保存设置 · 托盘{}，登录自启{}，查询日志{}",
+                on_off(self.settings.tray),
+                on_off(self.settings.autostart),
+                on_off(self.settings.logging)
+            ),
+        );
         if !self.settings.logging {
             self.logs.clear();
         }
@@ -143,6 +193,7 @@ impl Manager {
         if next.managed && next.settings.logging {
             next.logs = std::mem::take(&mut self.logs);
         }
+        next.system_logs = std::mem::take(&mut self.system_logs);
         *self = next;
     }
     fn preference(dir: &Path, sandbox: bool) -> PathBuf {
@@ -186,18 +237,22 @@ impl Manager {
                 &serde_json::to_vec(&net.policy)?,
             )?;
             self.set_network(net);
+            self.event("信息", "网卡", format!("已保存选择 · {}", self.network));
         }
         Ok(())
     }
-    pub fn open(sandbox: Option<&Path>) -> Result<Self> {
-        let paths = Paths::new(sandbox)?;
-        let dir = match sandbox {
+    fn data_dir(sandbox: Option<&Path>) -> Result<PathBuf> {
+        Ok(match sandbox {
             Some(path) => path.canonicalize()?,
             None => directories::ProjectDirs::from("org", "HostsManager", "HostsManager")
                 .context("无法确定用户数据目录")?
                 .data_local_dir()
                 .to_owned(),
-        };
+        })
+    }
+    pub fn open(sandbox: Option<&Path>) -> Result<Self> {
+        let paths = Paths::new(sandbox)?;
+        let dir = Self::data_dir(sandbox)?;
         let req = serde_json::to_vec(&Request {
             revision: 0,
             action: Action::Status,
@@ -226,6 +281,9 @@ impl Manager {
             Ok(b) => b,
             Err(e) if e.to_string() == "后台服务未运行" => {
                 let changed = self.enabled || !self.network.starts_with("后台已退出");
+                if changed {
+                    self.event("警告", "服务", "后台已退出，请检查 DNS 恢复状态");
+                }
                 self.enabled = false;
                 self.listeners.clear();
                 self.network = "后台已退出，请重新打开并检查恢复状态".into();
@@ -242,17 +300,60 @@ impl Manager {
         {
             return Ok(false);
         }
+        if external && !self.network.ends_with("hosts 已被外部修改") {
+            self.event("警告", "Hosts", "检测到 hosts 文件被外部修改");
+        }
         self.replace_view(serde_json::from_slice(&self.read_service(Action::Status)?)?);
         Ok(true)
     }
     fn perform(&mut self, action: Action) -> Result<()> {
-        let payload = serde_json::to_vec(&Request {
-            revision: self.revision,
+        let (source, op) = match &action {
+            Action::Takeover { .. } => ("接管", "接管系统 Hosts"),
+            Action::Enable(true) => ("服务", "启用本地 DNS"),
+            Action::Enable(false) => ("服务", "暂停本地 DNS"),
+            Action::Save(config) if self.config.active != config.active => ("配置", "切换激活配置"),
+            Action::Save(_) => ("配置", "保存配置"),
+            Action::SetPolicy(_) => ("网卡", "保存网卡选择"),
+            Action::ReloadAdapters => ("网卡", "刷新网卡列表"),
+            Action::Undo => ("接管", "撤销接管"),
+            Action::Logging(_) => ("设置", "更新查询日志开关"),
+            _ => bail!("无效的修改请求"),
+        };
+        let routing = matches!(
             action,
-        })?;
-        let bytes = ipc::request(&self.dir, self.sandbox, true, &payload)?;
-        self.replace_view(serde_json::from_slice(&bytes)?);
-        Ok(())
+            Action::Takeover { .. } | Action::Enable(true) | Action::Save(_)
+        );
+        let mut events = vec![SystemLog::new("信息", source, format!("开始{op}"))];
+        let result = (|| -> Result<()> {
+            let payload = serde_json::to_vec(&service::ClientRequest {
+                diagnostics: true,
+                request: Request {
+                    revision: self.revision,
+                    action,
+                },
+            })?;
+            let bytes = ipc::request(&self.dir, self.sandbox, true, &payload)?;
+            // An already running older daemon ignores the optional diagnostics flag.
+            // Decode its original reply without retrying the system change.
+            let view = match serde_json::from_slice::<service::Operation>(&bytes) {
+                Ok(reply) => {
+                    events.extend(reply.events);
+                    reply.result.map_err(anyhow::Error::msg)?
+                }
+                Err(_) => serde_json::from_slice::<View>(&bytes)?,
+            };
+            self.replace_view(view);
+            if routing && self.enabled {
+                events.push(SystemLog::new("信息", "上游", self.upstream_summary()));
+            }
+            Ok(())
+        })();
+        events.push(match &result {
+            Ok(()) => SystemLog::new("信息", source, format!("{op}完成")),
+            Err(e) => SystemLog::new("错误", source, format!("{op}失败，{e:#}")),
+        });
+        self.history().append(&events);
+        result
     }
     pub fn takeover(&mut self) -> Result<()> {
         ensure!(!self.network.starts_with("暂不可接管"), "{}", self.network);
@@ -294,6 +395,7 @@ impl Manager {
             ipc::request(&self.dir, self.sandbox, false, &req)? == ipc::SHUTDOWN,
             "停止失败"
         );
+        self.event("信息", "服务", "后台服务已确认停止请求");
         Ok(())
     }
 }
@@ -318,12 +420,17 @@ fn daemon(port: u16, root: Option<&Path>) -> Result<()> {
         .stdout(Stdio::null())
         .spawn()?;
     let result = ipc::serve(port, |payload| {
-        let req: Request = serde_json::from_slice(payload)?;
+        let client: service::ClientRequest = serde_json::from_slice(payload)?;
+        let req = client.request;
         if matches!(req.action, Action::Shutdown) {
             service.recover()?;
             return Ok(ipc::SHUTDOWN.to_vec());
         }
-        service.handle(req)
+        if client.diagnostics {
+            service.operation(req)
+        } else {
+            service.handle(req)
+        }
     });
     let restored = service.recover();
     drop(service);
@@ -378,8 +485,18 @@ pub fn entry() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("无效参数"))?;
     if matches!(action.as_str(), "help" | "-h" | "--help") {
         println!(
-            "hosts-manager [--sandbox DIR] [--background | status | logs | clear-logs | logging on|off | adapters smart | adapters manual ID... | takeover --confirm | enable | disable | undo --confirm | export | import FILE | shutdown | recover]"
+            "hosts-manager [--sandbox DIR] [--background | --show-logs | status | system-logs | clear-system-logs | logs | clear-logs | logging on|off | adapters smart | adapters manual ID... | takeover --confirm | enable | disable | undo --confirm | export | import FILE | shutdown | recover]"
         );
+        return Ok(());
+    }
+    if matches!(action.as_str(), "system-logs" | "clear-system-logs") {
+        let dir = Manager::data_dir(sandbox.as_deref())?;
+        let history = History::new(&dir, sandbox.is_some());
+        if action == "system-logs" {
+            println!("{}", serde_json::to_string_pretty(&history.read()?)?);
+        } else if dir.exists() {
+            history.clear()?;
+        }
         return Ok(());
     }
     if action == "recover" {
@@ -388,7 +505,7 @@ pub fn entry() -> Result<()> {
         return Ok(());
     }
     #[cfg(all(windows, feature = "desktop"))]
-    if matches!(action.as_str(), "" | "--background") {
+    if matches!(action.as_str(), "" | "--background" | "--show-logs") {
         use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
         // Only detach a private console created by Explorer.
         let mut ids = [0; 2];
@@ -400,9 +517,40 @@ pub fn entry() -> Result<()> {
     }
     let mut manager = Manager::open(sandbox.as_deref())?;
     match action.as_str() {
-        "" | "--background" => {
+        "" | "--background" | "--show-logs" => {
             #[cfg(feature = "desktop")]
-            crate::desktop::run(manager, action == "--background");
+            {
+                manager.event(
+                    "信息",
+                    "桌面",
+                    if action == "--show-logs" {
+                        "已打开日志窗口"
+                    } else if manager.sandbox {
+                        "已打开沙箱"
+                    } else {
+                        "已启动 Hosts Manager"
+                    },
+                );
+                if manager.enabled {
+                    manager.event(
+                        "信息",
+                        "服务",
+                        format!(
+                            "已连接本地 DNS · {}",
+                            manager
+                                .listeners
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("、")
+                        ),
+                    );
+                    manager.event("信息", "上游", manager.upstream_summary());
+                } else if manager.network.starts_with("暂不可接管") {
+                    manager.event("警告", "网卡", &manager.network);
+                }
+                crate::desktop::run(manager, action == "--background", action == "--show-logs");
+            }
             #[cfg(not(feature = "desktop"))]
             bail!("请使用 desktop 特性构建，或传入 status");
             #[cfg(feature = "desktop")]

@@ -19,7 +19,7 @@ use gpui_kit::{
     *,
 };
 
-pub fn run(manager: Manager, background: bool) {
+pub fn run(manager: Manager, background: bool, show_logs: bool) {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -58,7 +58,7 @@ pub fn run(manager: Manager, background: bool) {
                             break;
                         }
                     }
-                    let flags = |m: &Manager| (m.settings.tray, m.managed, m.enabled);
+                    let flags = |m: &Manager| (m.settings.tray && !show_logs, m.managed, m.enabled);
                     let state = match &visible {
                         Some((_, view)) => {
                             cx.update(|cx| view.read(cx).manager.as_ref().map(flags))
@@ -150,7 +150,7 @@ pub fn run(manager: Manager, background: bool) {
                                 cx.activate(true)
                             });
                         } else if let Some(m) = hidden.take() {
-                            match cx.update(|cx| open_window(m, cx)).await {
+                            match cx.update(|cx| open_window(m, show_logs, cx)).await {
                                 Ok(pair) => visible = Some(pair),
                                 Err(e) => {
                                     eprintln!("打开窗口失败，{e:#}");
@@ -190,6 +190,7 @@ pub fn run(manager: Manager, background: bool) {
 
 pub(crate) fn open_window(
     manager: Manager,
+    show_logs: bool,
     cx: &mut App,
 ) -> Task<Result<(AnyWindowHandle, Entity<Desktop>)>> {
     let bounds = Bounds::centered(None, size(px(1100.), px(740.)), cx);
@@ -206,6 +207,9 @@ pub(crate) fn open_window(
     };
     gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| Desktop::new(manager, window, cx));
+        if show_logs {
+            view.update(cx, |s, cx| s.open(Page::SystemLogs, window, cx));
+        }
         let weak = view.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             weak.upgrade()

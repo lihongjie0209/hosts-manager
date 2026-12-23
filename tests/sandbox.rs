@@ -183,3 +183,43 @@ fn query_logging_is_opt_in_and_counters_are_independent() {
     run(dir, &["undo", "--confirm"]);
     cli(dir, &["shutdown"], true);
 }
+
+#[test]
+fn system_history_survives_failures_and_is_independent_of_query_capture() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let events = || run(dir, &["system-logs"]);
+    assert_eq!(events(), json!([]));
+    cli(dir, &["enable"], false);
+    assert_eq!(events()[0]["level"], "错误");
+    let state = run(dir, &["takeover", "--confirm"]);
+    let addr = state["listeners"][0].as_str().unwrap().parse().unwrap();
+    assert!(
+        events()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["source"] == "监听" && e["message"].as_str().unwrap().contains("TCP"))
+    );
+    run(dir, &["logging", "on"]);
+    query(addr, "private-query.test");
+    assert_eq!(run(dir, &["logs"])[0]["domain"], "private-query.test");
+    assert!(!events().to_string().contains("private-query.test"));
+    run(dir, &["clear-logs"]);
+    assert!(!events().as_array().unwrap().is_empty());
+    query(addr, "second.test");
+    cli(dir, &["clear-system-logs"], true);
+    assert_eq!(events(), json!([]));
+    assert_eq!(run(dir, &["logs"])[0]["domain"], "second.test");
+    run(dir, &["undo", "--confirm"]);
+    cli(dir, &["shutdown"], true);
+    assert!(
+        events()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["source"] == "Hosts")
+    );
+    cli(dir, &["clear-system-logs"], true);
+    assert_eq!(events(), json!([]));
+}

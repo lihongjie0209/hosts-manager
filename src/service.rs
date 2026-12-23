@@ -1,7 +1,7 @@
 //! The journal is written before any system changes. A second process can
 //! replay it without a running UI, IPC channel or DNS resolver.
 use crate::{
-    Config, Profile,
+    Config, Profile, SystemLog,
     dns::Server,
     files::{Paths, atomic_write},
     platform::{self, Network, Policy},
@@ -39,6 +39,21 @@ pub enum Action {
 pub struct Request {
     pub revision: u64,
     pub action: Action,
+}
+
+// Older clients send just Request and must continue receiving a bare View.
+#[derive(Serialize, Deserialize)]
+pub struct ClientRequest {
+    #[serde(default)]
+    pub diagnostics: bool,
+    #[serde(flatten)]
+    pub request: Request,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Operation {
+    pub events: Vec<SystemLog>,
+    pub result: std::result::Result<View, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,6 +158,7 @@ pub struct Service {
     state: Option<Journal>,
     server: Option<Server>,
     logs: crate::dns::QueryLogs,
+    events: Vec<SystemLog>,
     _lock: fs::File,
 }
 
@@ -181,6 +197,7 @@ impl Service {
             state,
             server: None,
             logs: Default::default(),
+            events: vec![],
             _lock: lock,
         };
         if let Some(s) = service.state.as_mut()
@@ -193,6 +210,17 @@ impl Service {
             .logs
             .set_enabled(service.state.as_ref().is_some_and(|s| s.logging));
         Ok(service)
+    }
+    pub fn operation(&mut self, request: Request) -> Result<Vec<u8>> {
+        self.events.clear();
+        let result = self.dispatch(request).map_err(|e| format!("{e:#}"));
+        Ok(serde_json::to_vec(&Operation {
+            events: std::mem::take(&mut self.events),
+            result,
+        })?)
+    }
+    fn note(&mut self, source: &str, message: impl AsRef<str>) {
+        self.events.push(SystemLog::new("信息", source, message));
     }
     fn commit(&mut self, mut state: Journal) -> Result<()> {
         ensure!(
@@ -247,6 +275,7 @@ impl Service {
         if let Some(snapshot) = &s.snapshot {
             ensure!(!self.paths.sandbox, "沙箱拒绝真实网卡配置");
             platform::restore(snapshot).context("网卡恢复失败，已保留恢复日志")?;
+            self.note("网卡", "已恢复原 DNS 设置");
             s.snapshot = None;
         }
         self.server = None;
@@ -260,6 +289,7 @@ impl Service {
                 fs::rename(self.paths.dir.join("journal.json"), archived)?;
                 self.state = None;
                 self.logs = Default::default();
+                self.note("Hosts", "已恢复原文件并归档配置");
             }
             Phase::Active => {
                 s.phase = Phase::Paused;
@@ -309,6 +339,7 @@ impl Service {
                 "网卡或上游已变更，请刷新网卡列表后确认"
             );
         }
+        self.note("网卡", &network.summary);
         state.network = network;
         state.snapshot = snapshot;
         let addresses = if self.paths.sandbox {
@@ -330,9 +361,11 @@ impl Service {
         for addr in server.addrs() {
             probe_dns(*addr, &probe)
                 .with_context(|| format!("本地 DNS 自检失败，监听地址 {addr}"))?;
+            self.note("监听", format!("{addr} 的 UDP 和 TCP 自检通过"));
         }
         if !self.paths.sandbox {
             crate::dns::check_upstream(&pool)?;
+            self.note("上游", "根域 NS 查询通过");
         }
         self.commit(state.clone())?;
         self.server = Some(server);
@@ -347,13 +380,16 @@ impl Service {
                 state.snapshot.as_mut().unwrap().mark_attempt(n);
                 self.commit(state.clone())?;
                 state.snapshot.as_ref().unwrap().apply_next()?;
+                self.note("网卡", format!("已设置回环 DNS（{n}/{total}）"));
             }
             if first.is_some() {
                 self.paths.replace(&state.original, &state.baseline)?;
+                self.note("Hosts", "已备份原文件并写入基础模板");
             }
             self.flush();
             if !self.paths.sandbox {
                 verify_system(&probe, &state.network)?;
+                self.note("系统解析", "系统解析器验证通过");
             }
             self.server
                 .as_ref()
@@ -363,9 +399,15 @@ impl Service {
             self.commit(state)
         })();
         if let Err(e) = change {
+            self.events.push(SystemLog::new(
+                "警告",
+                "回滚",
+                "接管未通过，开始恢复此前设置",
+            ));
             if let Err(r) = self.recover() {
                 bail!("接管失败 {e:#}，恢复失败 {r:#}")
             }
+            self.note("回滚", "已恢复此前设置");
             bail!("接管失败，已回滚。{e:#}")
         }
         Ok(())
@@ -398,6 +440,7 @@ impl Service {
         Ok(())
     }
     pub fn handle(&mut self, request: Request) -> Result<Vec<u8>> {
+        self.events.clear();
         match request.action {
             Action::Logs => Ok(serde_json::to_vec(&self.logs.list())?),
             Action::ClearLogs => {

@@ -27,7 +27,9 @@ mod files;
 mod ipc;
 mod manager;
 mod service;
+mod system_log;
 pub use manager::{Manager, entry};
+pub use system_log::SystemLog;
 #[cfg(feature = "desktop")]
 mod desktop;
 
