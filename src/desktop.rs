@@ -1,9 +1,13 @@
 //! Desktop controller. The manager is moved into the executor while a system
 //! operation is in flight, so there is only ever one writer.
+mod adapters;
 mod fields;
 mod views;
 
-use crate::{Config, Manager, Profile};
+use crate::{
+    Config, Manager, Profile,
+    platform::{Adapter, Policy},
+};
 use anyhow::{Result, ensure};
 use gpui_kit::{
     component::{
@@ -78,6 +82,7 @@ enum Page {
     Edit,
     Create,
     Global,
+    Adapters,
     Undo,
     Delete,
 }
@@ -86,6 +91,7 @@ struct Desktop {
     manager: Option<Manager>,
     page: Page,
     selected: usize,
+    selection: adapters::Selection,
     name: Entity<InputState>,
     dns: Entity<InputState>,
     editor: Entity<TextareaState>,
@@ -110,6 +116,7 @@ impl Desktop {
         Self {
             page: Page::Rules,
             selected: manager.config.active,
+            selection: Default::default(),
             manager: Some(manager),
             name: cx.new(|cx| InputState::new(w, cx).placeholder("例如   本地开发")),
             dns: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用默认上游")),
@@ -196,6 +203,9 @@ impl Desktop {
                 dns = fields::display(&profile.upstreams);
                 text = fields::format_rules(profile);
             }
+            Page::Adapters => {
+                self.selection = adapters::Selection::from_saved(&m.policy, &m.adapters)
+            }
             Page::Global => dns = fields::display(&m.config.upstreams),
             Page::Original => text = m.original.clone(),
             Page::Create => {}
@@ -241,6 +251,17 @@ impl Desktop {
         cx: &mut Context<Self>,
         action: impl FnOnce(&mut Manager) -> Result<()> + Send + 'static,
     ) {
+        self.apply_then(label, selected, Page::Rules, cx, action);
+    }
+
+    fn apply_then(
+        &mut self,
+        label: &'static str,
+        selected: usize,
+        next: Page,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Manager) -> Result<()> + Send + 'static,
+    ) {
         if self.offline {
             return;
         }
@@ -262,7 +283,7 @@ impl Desktop {
                     Ok(()) => {
                         view.selected = selected.min(manager.config.profiles.len() - 1);
                         view.offline = false;
-                        view.page = Page::Rules;
+                        view.page = next;
                     }
                     Err(err) => view.error = Some(format!("{err:#}")),
                 }
@@ -321,6 +342,13 @@ impl Desktop {
             return;
         }
         match self.page {
+            Page::Adapters if !m.enabled => {
+                if let Some(policy) = self.selection.policy(&m.adapters) {
+                    self.apply("正在保存网卡选择", self.selected, cx, move |m| {
+                        m.save_policy(policy)
+                    });
+                }
+            }
             Page::Takeover => self.apply("正在备份并启用本地 DNS", 0, cx, Manager::takeover),
             Page::Undo => self.apply("正在恢复系统配置", 0, cx, Manager::undo),
             Page::Delete => {
