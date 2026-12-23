@@ -195,7 +195,16 @@ impl Desktop {
                 nav(cx, "logs", "查询日志", Page::Logs)
                     .icon(IconName::FileText)
                     .ghost()
-                    .disabled(locked),
+                    .disabled(!matches!(self.page, Page::Rules | Page::SystemLogs)),
+            )
+            .child(
+                nav(cx, "system-logs", "系统日志", Page::SystemLogs)
+                    .icon(IconName::SquareTerminal)
+                    .ghost()
+                    .disabled(!matches!(
+                        self.page,
+                        Page::Rules | Page::Logs | Page::Takeover | Page::Undo
+                    )),
             )
             .child(
                 nav(cx, "settings", "设置", Page::Settings)
@@ -606,7 +615,7 @@ impl Desktop {
                         .child(Textarea::new(&self.editor).min_h(px(172.)).h_full());
                 }
             }
-            Page::Rules | Page::Logs => unreachable!(),
+            Page::Rules | Page::Logs | Page::SystemLogs => unreachable!(),
         }
         let danger = matches!(self.page, Page::Delete | Page::Undo);
         let blocked = match self.page {
@@ -711,7 +720,7 @@ impl Desktop {
                 })
                 .child(match self.page {
                     Page::Rules => self.rules(m, cx),
-                    Page::Logs => self.logs_page(m, cx),
+                    Page::Logs | Page::SystemLogs => self.logs_page(m, cx),
                     _ => self.form_page(m, cx),
                 }),
         )

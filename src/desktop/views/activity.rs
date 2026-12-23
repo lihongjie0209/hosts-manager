@@ -101,15 +101,33 @@ impl Desktop {
     }
 
     pub(super) fn logs_page(&self, m: &Manager, cx: &Context<Self>) -> Div {
-        let query = self.log_filter.read(cx).value().trim().to_lowercase();
-        let filtered: Vec<_> = m
-            .logs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, log)| matches_log(log, &query).then_some(i))
+        let system = self.page == Page::SystemLogs;
+        let (filter, scroll, total) = if system {
+            (
+                &self.system_filter,
+                &self.system_scroll,
+                m.system_logs.len(),
+            )
+        } else {
+            (&self.log_filter, &self.log_scroll, m.logs.len())
+        };
+        let blocked = !system && (!m.managed || self.offline);
+        let query = filter.read(cx).value().trim().to_lowercase();
+        let filtered: Vec<_> = (0..total)
+            .filter(|&index| {
+                if system {
+                    matches_system_log(&m.system_logs[index], &query)
+                } else {
+                    matches_log(&m.logs[index], &query)
+                }
+            })
             .collect();
         let count = filtered.len();
-        let note = if !m.managed {
+        let note = if system {
+            "本地保存最近 500 条，每 2 秒刷新。"
+        } else if self.offline {
+            "后台离线，查询日志暂时无法更新。"
+        } else if !m.managed {
             "尚未接管，暂无本地 DNS 查询。"
         } else if !m.settings.logging {
             "记录已关闭，可在设置中开启。"
@@ -125,19 +143,31 @@ impl Desktop {
             .gap_4()
             .child(
                 row()
-                    .child(heading("查询日志"))
+                    .child(heading(if system {
+                        "系统日志"
+                    } else {
+                        "查询日志"
+                    }))
+                    .child(
+                        if system {
+                            nav(cx, "to-query", "切换至查询日志", Page::Logs)
+                        } else {
+                            nav(cx, "to-system", "切换至系统日志", Page::SystemLogs)
+                        }
+                        .ghost(),
+                    )
                     .child(grow())
                     .child(
                         Button::new("refresh-logs")
                             .icon(IconName::RefreshCw)
                             .label("刷新")
-                            .disabled(!m.managed || self.offline)
+                            .disabled(blocked)
                             .on_click(cx.listener(|s, _, _, cx| s.load_logs(cx))),
                     )
                     .child(
                         Button::new("clear-logs")
                             .label("清空")
-                            .disabled(m.logs.is_empty() || self.offline || self.confirm_clear)
+                            .disabled(total == 0 || blocked || self.confirm_clear)
                             .on_click(cx.listener(|s, _, _, cx| {
                                 s.confirm_clear = true;
                                 cx.notify()
@@ -148,7 +178,7 @@ impl Desktop {
             .child(
                 row().child(grow().child(hint(note))).child(
                     div().w(px(306.)).child(
-                        Input::new(&self.log_filter)
+                        Input::new(filter)
                             .prefix(Icon::new(IconName::Search).small())
                             .cleanable(true),
                     ),
@@ -160,7 +190,11 @@ impl Desktop {
                     .p_2()
                     .bg(rgb(0xfff1f0))
                     .rounded_lg()
-                    .child(grow().child("清空所有查询记录？未匹配筛选条件的记录也会删除。"))
+                    .child(grow().child(if system {
+                        "清空本地所有系统日志？包含未匹配筛选条件的记录。"
+                    } else {
+                        "清空所有查询记录？未匹配筛选条件的记录也会删除。"
+                    }))
                     .child(
                         Button::new("cancel-clear")
                             .label("取消")
@@ -173,16 +207,29 @@ impl Desktop {
                         Button::new("confirm-clear")
                             .label("确认清空")
                             .danger()
-                            .disabled(self.offline)
-                            .on_click(cx.listener(|s, _, _, cx| {
+                            .disabled(blocked)
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if !s.confirm_clear || (s.page == Page::SystemLogs) != system {
+                                    return;
+                                }
                                 s.confirm_clear = false;
-                                s.apply_then(
-                                    "正在清空查询日志",
-                                    s.selected,
-                                    Page::Logs,
-                                    cx,
-                                    Manager::clear_logs,
-                                )
+                                if system {
+                                    s.apply_then(
+                                        "正在清空系统日志",
+                                        s.selected,
+                                        Page::SystemLogs,
+                                        cx,
+                                        Manager::clear_system_logs,
+                                    )
+                                } else {
+                                    s.apply_then(
+                                        "正在清空查询日志",
+                                        s.selected,
+                                        Page::Logs,
+                                        cx,
+                                        Manager::clear_logs,
+                                    )
+                                }
                             })),
                     ),
             );
@@ -196,13 +243,19 @@ impl Desktop {
             .border_color(rgb(BORDER))
             .overflow_hidden()
             .child(
-                log_columns(["本地时间", "域名", "类型", "配置", "来源", "结果", "耗时"])
-                    .bg(rgb(SOFT))
-                    .h(px(38.))
-                    .text_color(rgb(MUTED)),
+                (if system {
+                    system_columns(["本地时间", "级别", "来源", "消息"])
+                } else {
+                    log_columns(["本地时间", "域名", "类型", "配置", "来源", "结果", "耗时"])
+                })
+                .bg(rgb(SOFT))
+                .h(px(38.))
+                .text_color(rgb(MUTED)),
             );
         if count == 0 {
-            let message = if m.logs.is_empty() {
+            let message = if total == 0 && system {
+                "暂无系统日志"
+            } else if total == 0 {
                 if !m.settings.logging {
                     "查询日志未开启"
                 } else {
@@ -220,33 +273,40 @@ impl Desktop {
                     .gap_3()
                     .child(Icon::new(IconName::Inbox).large())
                     .child(message)
-                    .when(!m.settings.logging, |e| {
+                    .when(!system && !m.settings.logging && !self.offline, |e| {
                         e.child(nav(cx, "open-settings", "前往设置", Page::Settings))
                     }),
             );
         } else {
             table = table.child(
                 uniform_list(
-                    "query-log-rows",
+                    if system {
+                        "system-log-rows"
+                    } else {
+                        "query-log-rows"
+                    },
                     count,
                     cx.processor(move |s, range: std::ops::Range<usize>, _, _| {
                         range
                             .filter_map(|i| {
                                 let index = *filtered.get(i)?;
-                                let log = s.manager.as_ref()?.logs.get(index)?;
-                                Some(log_row(index, log))
+                                let manager = s.manager.as_ref()?;
+                                if system {
+                                    Some(system_row(index, manager.system_logs.get(index)?))
+                                } else {
+                                    Some(log_row(index, manager.logs.get(index)?))
+                                }
                             })
                             .collect()
                     }),
                 )
-                .track_scroll(&self.log_scroll)
+                .track_scroll(scroll)
                 .min_h_0()
                 .flex_1(),
             );
         }
         page.child(table).child(hint(format!(
-            "显示 {count} / {} 条   ·   悬停查看完整记录",
-            m.logs.len()
+            "显示 {count} / {total} 条   ·   悬停查看完整记录"
         )))
     }
 }
@@ -265,7 +325,14 @@ fn matches_log(log: &QueryLog, query: &str) -> bool {
 }
 
 fn log_columns(cells: [&str; 7]) -> Div {
-    let widths = [84., 0., 55., 84., 78., 0., 65.];
+    columns(cells, [84., 0., 55., 84., 78., 0., 65.])
+}
+
+fn system_columns(cells: [&str; 4]) -> Div {
+    columns(cells, [122., 60., 110., 0.])
+}
+
+fn columns<const N: usize>(cells: [&str; N], widths: [f32; N]) -> Div {
     let mut r = row()
         .w_full()
         .flex_none()
@@ -285,17 +352,48 @@ fn log_columns(cells: [&str; 7]) -> Div {
     r
 }
 
-fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
-    let timestamp = i64::try_from(log.timestamp_ms)
+fn matches_system_log(log: &SystemLog, query: &str) -> bool {
+    query.is_empty()
+        || [&log.level, &log.source, &log.message]
+            .into_iter()
+            .any(|s| s.to_lowercase().contains(query))
+}
+
+fn system_row(i: usize, log: &SystemLog) -> Stateful<Div> {
+    let (time, date) = local_time(log.timestamp_ms, "%m-%d %H:%M:%S");
+    let details = format!(
+        "{}   ·   {}   ·   {}\n{}",
+        date, log.level, log.source, log.message
+    );
+    let tone = match log.level.as_str() {
+        "错误" => RED,
+        "警告" => 0x914000,
+        _ => INK,
+    };
+    system_columns([&time, &log.level, &log.source, &log.message])
+        .h(px(42.))
+        .text_color(rgb(tone))
+        .id(("system-log", i))
+        .hover(|e| e.bg(rgb(SOFT)))
+        .tooltip(move |w, cx| Tooltip::new(details.clone()).build(w, cx))
+}
+
+fn local_time(timestamp_ms: u64, format: &str) -> (String, String) {
+    let timestamp = i64::try_from(timestamp_ms)
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
         .map(|d| d.with_timezone(&chrono::Local));
     let time = timestamp
-        .map(|d| d.format("%H:%M:%S").to_string())
+        .map(|d| d.format(format).to_string())
         .unwrap_or_else(|| "—".into());
     let date = timestamp
         .map(|d| d.format("%Y-%m-%d %H:%M:%S%.3f").to_string())
         .unwrap_or_else(|| "—".into());
+    (time, date)
+}
+
+fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
+    let (time, date) = local_time(log.timestamp_ms, "%H:%M:%S");
     let latency = format!("{} ms", log.elapsed_ms);
     let detail = format!(
         "{}   ·   {}\n{}   {}\n{}   ·   {}\n{}",
@@ -318,7 +416,20 @@ fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{QueryLog, matches_log};
+    use super::{QueryLog, SystemLog, matches_log, matches_system_log};
+    #[test]
+    fn system_filter_matches_source_message_and_level() {
+        let log = SystemLog {
+            timestamp_ms: 0,
+            level: "错误".into(),
+            source: "DNS".into(),
+            message: "Wi-Fi 不可用".into(),
+        };
+        for term in ["错误", "dns", "wi-fi", "不可用", ""] {
+            assert!(matches_system_log(&log, term))
+        }
+        assert!(!matches_system_log(&log, "正常"));
+    }
     #[test]
     fn search_is_case_insensitive_and_includes_context() {
         let log = QueryLog {

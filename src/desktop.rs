@@ -4,6 +4,7 @@ mod adapters;
 mod fields;
 mod live;
 mod views;
+use crate::SystemLog;
 
 use crate::{
     Config, Manager, Profile, QueryLog, Settings,
@@ -226,6 +227,7 @@ enum Page {
     Adapters,
     Settings,
     Logs,
+    SystemLogs,
     Undo,
     Delete,
 }
@@ -235,6 +237,8 @@ pub(crate) struct Desktop {
     settings: Settings,
     log_filter: Entity<InputState>,
     log_scroll: UniformListScrollHandle,
+    system_filter: Entity<InputState>,
+    system_scroll: UniformListScrollHandle,
     confirm_clear: bool,
     pending_status: Option<live::Status>,
     page: Page,
@@ -259,6 +263,7 @@ impl Desktop {
 
     fn new(manager: Manager, w: &mut Window, cx: &mut Context<Self>) -> Self {
         Self::watch_service(cx);
+        Self::watch_system_logs(cx);
         let search = cx.new(|cx| InputState::new(w, cx).placeholder("搜索规则或试算域名"));
         cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -275,6 +280,14 @@ impl Desktop {
             }
         })
         .detach();
+        let system_filter = cx.new(|cx| InputState::new(w, cx).placeholder("搜索级别、来源或消息"));
+        cx.subscribe(&system_filter, |s, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                s.system_scroll = Default::default();
+                cx.notify()
+            }
+        })
+        .detach();
         Self {
             page: Page::Rules,
             selected: manager.config.active,
@@ -282,6 +295,8 @@ impl Desktop {
             settings: manager.settings.clone(),
             log_filter,
             log_scroll: Default::default(),
+            system_filter,
+            system_scroll: Default::default(),
             confirm_clear: false,
             pending_status: None,
             manager: Some(manager),
@@ -315,7 +330,7 @@ impl Desktop {
                 self.selection = adapters::Selection::from_saved(&m.policy, &m.adapters)
             }
             Page::Settings => self.settings = m.settings.clone(),
-            Page::Logs => self.confirm_clear = false,
+            Page::Logs | Page::SystemLogs => self.confirm_clear = false,
             Page::Global => dns = fields::display(&m.config.upstreams),
             Page::Original => text = m.original.clone(),
             Page::Create => {}
@@ -351,7 +366,7 @@ impl Desktop {
         self.stale_form = false;
         self.page = page;
         self.error = None;
-        if page == Page::Logs && m.managed {
+        if page == Page::SystemLogs || (page == Page::Logs && m.managed) {
             self.load_logs(cx);
         }
         cx.notify();
@@ -375,7 +390,7 @@ impl Desktop {
         cx: &mut Context<Self>,
         action: impl FnOnce(&mut Manager) -> Result<()> + Send + 'static,
     ) {
-        if self.offline {
+        if self.offline && next != Page::SystemLogs {
             return;
         }
         let Some(mut manager) = self.manager.take() else {
@@ -396,7 +411,9 @@ impl Desktop {
                 match result {
                     Ok(()) => {
                         view.selected = selected.min(manager.config.profiles.len() - 1);
-                        view.offline = false;
+                        if next != Page::SystemLogs {
+                            view.offline = false;
+                        }
                         view.page = next;
                     }
                     Err(err) => view.error = Some(format!("{err:#}")),

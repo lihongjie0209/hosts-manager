@@ -9,6 +9,50 @@ impl Desktop {
         Some((self.generation, manager.clone(), self.page == Page::Logs))
     }
 
+    /// File reads must not wait for a disconnected service or require takeover.
+    /// A clear or explicit refresh increments generation before touching storage.
+    pub(super) fn watch_system_logs(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let Ok(snapshot) = this.update(cx, |s, _| {
+                    s.manager
+                        .as_ref()
+                        .filter(|_| s.page == Page::SystemLogs)
+                        .map(|m| (s.generation, m.clone()))
+                }) else {
+                    break;
+                };
+                let Some((generation, mut manager)) = snapshot else {
+                    continue;
+                };
+                let logs = cx
+                    .background_executor()
+                    .spawn(async move { manager.load_system_logs().map(|_| manager.system_logs) })
+                    .await;
+                if this
+                    .update(cx, move |s, cx| {
+                        if s.page != Page::SystemLogs || generation != s.generation {
+                            return;
+                        }
+                        let Some(current) = s.manager.as_mut() else {
+                            return;
+                        };
+                        match logs {
+                            Ok(logs) => current.system_logs = logs,
+                            Err(err) => s.report_error(format!("读取系统日志失败，{err:#}"), cx),
+                        }
+                        cx.notify()
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn watch_service(cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
@@ -70,8 +114,8 @@ impl Desktop {
 
     /// A tray or daemon state change invalidates old confirmations. Preserve
     /// editable text unless the underlying data for that form actually changed.
-    pub(crate) fn sync_manager(&mut self, manager: Manager, cx: &mut Context<Self>) {
-        let Some(previous) = &self.manager else {
+    pub(crate) fn sync_manager(&mut self, mut manager: Manager, cx: &mut Context<Self>) {
+        let Some(previous) = &mut self.manager else {
             return;
         };
         self.generation += 1;
@@ -84,6 +128,7 @@ impl Desktop {
             Page::Adapters
                 if previous.policy == manager.policy && !replaced && !manager.enabled => {}
             Page::Logs => {}
+            Page::SystemLogs => manager.system_logs = std::mem::take(&mut previous.system_logs),
             _ => self.page = Page::Rules,
         }
         if replaced || changed {
@@ -94,6 +139,17 @@ impl Desktop {
     }
 
     pub(super) fn load_logs(&mut self, cx: &mut Context<Self>) {
+        self.confirm_clear = false;
+        if self.page == Page::SystemLogs {
+            self.apply_then(
+                "正在读取系统日志",
+                self.selected,
+                Page::SystemLogs,
+                cx,
+                Manager::load_system_logs,
+            );
+            return;
+        }
         self.apply_then(
             "正在读取查询日志",
             self.selected,
