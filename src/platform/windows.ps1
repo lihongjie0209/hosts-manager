@@ -1,26 +1,19 @@
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-function Select-ActiveAdapter {
+function Assert-NoNrpt {
     if (@(Get-DnsClientNrptPolicy -Effective).Count) { throw 'NRPT policy detected' }
-    $routes = @(Get-NetRoute | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') } |
-        Select-Object -ExpandProperty InterfaceIndex -Unique)
-    if ($routes.Count -ne 1) { throw 'Expected one default interface' }
-    $nic = Get-NetAdapter -InterfaceIndex $routes[0]
-    if (!$nic.HardwareInterface -or $nic.Status -ne 'Up') { throw 'Not an active physical network adapter' }
-    $other = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.ifIndex -ne $nic.ifIndex } |
-        ForEach-Object { Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex } |
-        ForEach-Object { $_.ServerAddresses } | Where-Object { $_ -and $_ -notlike 'fec0:0:0:ffff::*' })
-    if ($other.Count) { throw 'Other active DNS adapters detected' }
-    return $nic
 }
-function Read-Family($nic, $version) {
+function Read-Family($nic, $version, $entry) {
     $family = "IPv$version"
     $service = if ($version -eq 4) { 'Tcpip' } else { 'Tcpip6' }
     $guid = ([guid]$nic.InterfaceGuid).ToString('B')
     $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$service\Parameters\Interfaces\$guid"
     $property = Get-ItemProperty -LiteralPath $key
     $static = @($property.NameServer -split '[,;\s]+' | Where-Object { $_ })
-    $entry = Get-DnsClientServerAddress -InterfaceIndex $nic.ifIndex -AddressFamily $family
+    if ($null -eq $entry) {
+        $entry = Get-DnsClientServerAddress -InterfaceIndex $nic.ifIndex -AddressFamily $family
+    }
+    if ($null -eq $entry) { throw 'Missing DNS entry' }
     $servers = @($entry.ServerAddresses | Where-Object { $_ -and $_ -notlike 'fec0:0:0:ffff::*' })
     if ($static.Count -and (($static -join ',') -ne ($servers -join ','))) {
         throw "Managed or unsupported DNS settings on $family"
@@ -28,29 +21,62 @@ function Read-Family($nic, $version) {
     return @{version=$version;servers=$servers;auto=($static.Count -eq 0)}
 }
 if ($null -eq $snapshot) {
-    $nic = Select-ActiveAdapter
-    $families = @(foreach ($v in 4,6) {
-        if (Get-NetIPInterface -InterfaceIndex $nic.ifIndex | Where-Object { $_.AddressFamily -eq "IPv$v" }) {
-            Read-Family $nic $v
+    Assert-NoNrpt
+    # Bulk queries avoid invoking CIM for every adapter and address family.
+    $routes = @(Get-NetRoute | Where-Object { $_.DestinationPrefix -in @('0.0.0.0/0','::/0') } |
+        Select-Object -ExpandProperty InterfaceIndex -Unique)
+    $enabled = @{}
+    foreach ($ip in Get-NetIPInterface) {
+        $enabled["$($ip.InterfaceIndex):$($ip.AddressFamily)"] = $true
+    }
+    $entries = @{}
+    foreach ($dns in Get-DnsClientServerAddress) {
+        # MSFT_DNSClientServerAddress uses AF_INET (2) and AF_INET6 (23).
+        if ($dns.AddressFamily -notin 2,23) { continue }
+        $family = if ($dns.AddressFamily -eq 2) { 'IPv4' } else { 'IPv6' }
+        $entries["$($dns.InterfaceIndex):$family"] = $dns
+    }
+    $adapters = @(foreach ($nic in Get-NetAdapter | Sort-Object -Property ifIndex) {
+        if ($nic.Status -ne 'Up') { continue }
+        $adapter = @{
+            guid=([guid]$nic.InterfaceGuid).ToString()
+            name=$nic.Name
+            smart=($nic.HardwareInterface -and !$nic.Virtual -and $nic.ifIndex -in $routes)
+            families=$null
         }
+        try {
+            $adapter.families = @(foreach ($v in 4,6) {
+                $key = "$($nic.ifIndex):IPv$v"
+                if (!$enabled[$key]) { continue }
+                if (!$entries[$key]) { throw 'Missing DNS entry' }
+                Read-Family $nic $v $entries[$key]
+            })
+        } catch {
+            # An unsupported adapter must not hide the other candidates.
+            $adapter.families = $null
+        }
+        $adapter
     })
-    @{guid=([guid]$nic.InterfaceGuid).ToString();name=$nic.Name;families=$families} | ConvertTo-Json -Compress -Depth 5
+    ConvertTo-Json -InputObject $adapters -Compress -Depth 6
 } else {
     $nic = @(Get-NetAdapter | Where-Object { [guid]$_.InterfaceGuid -eq [guid]$snapshot.guid })
     if ($nic.Count -ne 1) { throw 'Original adapter unavailable' }
     $nic = $nic[0]
-    if ($enable -and (Select-ActiveAdapter).ifIndex -ne $nic.ifIndex) { throw 'Default route changed' }
+    if ($enable) {
+        Assert-NoNrpt
+        if ($nic.Status -ne 'Up') { throw 'Selected adapter disconnected' }
+    }
     $failures = @()
     foreach ($old in $snapshot.families) {
         try {
             $v = $old.version
             $local = if ($v -eq 4) { '127.0.0.1' } else { '::1' }
-            $current = Read-Family $nic $v
+            $entry = Get-DnsClientServerAddress -InterfaceIndex $nic.ifIndex -AddressFamily "IPv$v"
+            $current = Read-Family $nic $v $entry
             $owned = !$current.auto -and ($current.servers -join ',') -eq $local
             $same = $current.auto -eq $old.auto -and (($current.servers -join ',') -eq ($old.servers -join ','))
             if (($enable -and $owned) -or (!$enable -and ($same -or ($old.auto -and $current.auto)))) { continue }
             if (($enable -and !$same) -or (!$enable -and !$owned)) { throw "External DNS change on IPv$v" }
-            $entry = Get-DnsClientServerAddress -InterfaceIndex $nic.ifIndex -AddressFamily "IPv$v"
             if (!$enable -and $old.auto) {
                 $entry | Set-DnsClientServerAddress -ResetServerAddresses
             } else {
