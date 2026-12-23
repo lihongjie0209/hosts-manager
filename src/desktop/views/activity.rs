@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{WindowExt, tooltip::Tooltip};
 
 impl live::Status {
     pub(super) fn footer(&self) -> impl IntoElement {
@@ -43,7 +43,7 @@ impl live::Status {
 
 fn setting(title: &'static str, detail: &'static str, control: Switch) -> Div {
     row()
-        .py_4()
+        .py_2()
         .border_b_1()
         .border_color(rgb(BORDER))
         .gap_4()
@@ -58,10 +58,116 @@ fn setting(title: &'static str, detail: &'static str, control: Switch) -> Div {
         .child(control.accessibility_label(title))
 }
 
+const INSTALL_NOTE: &str =
+    "仅替换可执行文件，配置保持不变。安装后请完全退出应用（包括托盘和后台服务），重新打开后生效。";
+
 impl Desktop {
+    fn confirm_update(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let UpdateState::Available(version) = &self.update else {
+            return;
+        };
+        let version = version.clone();
+        let target = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let target = target.clone();
+            let expected = version.clone();
+            let confirm = Button::new("install-update")
+                .primary()
+                .label("确认下载并安装")
+                .on_click(move |_, w, cx| {
+                    w.close_dialog(cx);
+                    let _ = target.update(cx, |s, cx| {
+                        if matches!(&s.update, UpdateState::Available(v) if *v == expected)
+                            && s.manager.as_ref().is_some_and(|m| !m.sandbox)
+                        {
+                            s.install_update(cx);
+                        }
+                    });
+                });
+            dialog
+                .title(format!("下载并安装 v{version}？"))
+                .centered()
+                .width(px(430.))
+                .child(INSTALL_NOTE)
+                .footer(
+                    row()
+                        .justify_end()
+                        .child(
+                            Button::new("cancel-update")
+                                .label("取消")
+                                .on_click(|_, w, cx| w.close_dialog(cx)),
+                        )
+                        .child(confirm),
+                )
+        });
+    }
+
+    fn update_section(&self, sandbox: bool, cx: &Context<Self>) -> Div {
+        let (status, color) = match &self.update {
+            UpdateState::Idle => ("尚未检查更新".into(), MUTED),
+            UpdateState::Checking => ("正在检查更新…".into(), MUTED),
+            UpdateState::Current => ("已是最新版本".into(), GREEN),
+            UpdateState::Available(v) => (format!("有新版本 v{v}"), GREEN),
+            UpdateState::Installing => ("正在下载并安装，请勿退出…".into(), MUTED),
+            UpdateState::Installed(v) => {
+                (format!("已安装 v{v}，完全退出后重新打开即可生效"), GREEN)
+            }
+            UpdateState::Failed(error) => (format!("更新失败 · {error}"), RED),
+        };
+        let blocked = matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Installing | UpdateState::Installed(_)
+        );
+        col()
+            .gap_1()
+            .child(
+                row()
+                    .gap_3()
+                    .child(label(concat!(
+                        "Hosts Manager  v",
+                        env!("CARGO_PKG_VERSION")
+                    )))
+                    .child(grow())
+                    .child(
+                        Button::new("check-update")
+                            .label("检查更新")
+                            .disabled(blocked)
+                            .on_click(cx.listener(|s, _, _, cx| s.check_update(cx))),
+                    )
+                    .when(
+                        !sandbox && matches!(self.update, UpdateState::Available(_)),
+                        |r| {
+                            r.child(
+                                Button::new("request-update")
+                                    .primary()
+                                    .label("下载并安装")
+                                    .on_click(cx.listener(|s, _, w, cx| s.confirm_update(w, cx))),
+                            )
+                        },
+                    ),
+            )
+            .child(hint(status).text_color(rgb(color)))
+            .child(setting(
+                "自动检查更新",
+                if sandbox {
+                    "沙箱仅支持手动检查，无法安装更新。"
+                } else {
+                    "启动时及每 24 小时检查一次，确认后才会下载并安装。"
+                },
+                Switch::new("auto-update")
+                    .checked(!sandbox && self.settings.auto_update)
+                    .disabled(sandbox)
+                    .on_change(cx.listener(|s, val: &bool, _, cx| {
+                        s.settings.auto_update = *val;
+                        cx.notify()
+                    })),
+            ))
+    }
+
     pub(super) fn settings_page(&self, m: &Manager, cx: &Context<Self>) -> Div {
         col()
             .flex_none()
+            .child(self.update_section(m.sandbox, cx))
             .child(setting(
                 "系统托盘",
                 "关闭主窗口后可从托盘重新打开。完全退出程序会停止服务并恢复网卡 DNS。",

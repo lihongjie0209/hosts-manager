@@ -79,6 +79,11 @@ impl Desktop {
                         item(cx, title, selected)
                             .icon(icon)
                             .label(title)
+                            .when(
+                                page == Page::Settings
+                                    && matches!(self.update, UpdateState::Available(_)),
+                                |b| b.child(badge("更新", ACTIVE, SELECT)),
+                            )
                             .h(px(34.))
                             .disabled(
                                 self.offline && matches!(page, Page::Adapters | Page::Settings),
