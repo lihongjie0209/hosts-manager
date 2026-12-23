@@ -3,6 +3,7 @@
 mod adapters;
 mod fields;
 mod live;
+mod single;
 mod views;
 use crate::SystemLog;
 
@@ -226,6 +227,7 @@ enum Page {
     Original,
     Takeover,
     Edit,
+    Single,
     Create,
     Global,
     Adapters,
@@ -251,6 +253,7 @@ pub(crate) struct Desktop {
     name: Entity<InputState>,
     dns: Entity<InputState>,
     editor: Entity<TextareaState>,
+    single: Option<single::Form>,
     search: Entity<InputState>,
     error: Option<String>,
     pending: &'static str,
@@ -306,6 +309,7 @@ impl Desktop {
             manager: Some(manager),
             name: cx.new(|cx| InputState::new(w, cx).placeholder("例如   本地开发")),
             dns: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用默认上游")),
+            single: None,
             editor: cx.new(|cx| TextareaState::new(w, cx)),
             search,
             error: None,
@@ -505,6 +509,7 @@ impl Desktop {
                 let index = config.active;
                 self.save(config, index, cx)
             }
+            Page::Single => self.confirm_single(cx),
             Page::Create | Page::Edit | Page::Global => match self.form(m, cx) {
                 Ok((config, index)) => self.save(config, index, cx),
                 Err(err) => {
