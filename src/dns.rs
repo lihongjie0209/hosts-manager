@@ -39,6 +39,40 @@ pub struct QueryLog {
     pub source: String,
     pub result: String,
     pub elapsed_ms: u64,
+    #[serde(default)]
+    pub elapsed_us: u64,
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub attempts: Vec<UpstreamAttempt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpstreamAttempt {
+    pub address: SocketAddr,
+    pub elapsed_us: u64,
+    pub transport: String,
+    pub outcome: String,
+}
+
+// Reserve space for the original question, profile and answer within the
+// 8 MiB IPC limit for 500 rows. Keep the first failures and the final outcome.
+const MAX_ATTEMPTS: usize = 48;
+
+#[derive(Default)]
+struct Trace {
+    attempts: Vec<UpstreamAttempt>,
+    omitted: usize,
+}
+
+impl Trace {
+    fn record(&mut self, attempt: UpstreamAttempt) {
+        if self.attempts.len() == MAX_ATTEMPTS {
+            self.attempts.pop();
+            self.omitted += 1;
+        }
+        self.attempts.push(attempt);
+    }
 }
 
 #[derive(Default)]
@@ -142,10 +176,8 @@ fn summarize(reply: &Message, source: Source) -> (String, String) {
             error,
         } => {
             if let Some(error) = error {
-                result.push_str(&format!(
-                    " · {}",
-                    error.to_string().chars().take(160).collect::<String>()
-                ));
+                result.push_str(" · ");
+                result.push_str(&failure(&error));
             }
             if routed {
                 format!("分流 · {addr}")
@@ -234,9 +266,14 @@ impl Snapshot {
             .unwrap_or(&name);
         let counted = !is_probe(domain);
         let generation = if counted { logs.begin(raw.len()) } else { None };
-        let (bytes, reply, source) = self.resolve(raw, tcp, &request, domain)?;
-        if let Some(generation) = generation {
-            let (source, result) = summarize(&reply, source);
+        let mut trace = generation.map(|_| Trace::default());
+        let (bytes, reply, source) = self.resolve(raw, tcp, &request, domain, trace.as_mut())?;
+        if let (Some(generation), Some(trace)) = (generation, trace) {
+            let elapsed = started.elapsed();
+            let (source, mut result) = summarize(&reply, source);
+            if trace.omitted > 0 {
+                result.push_str(&format!(" · 省略 {} 条中间尝试", trace.omitted));
+            }
             logs.push(
                 generation,
                 QueryLog {
@@ -249,7 +286,10 @@ impl Snapshot {
                     profile: self.profile.clone(),
                     source,
                     result,
-                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    elapsed_us: elapsed.as_micros() as u64,
+                    transport: if tcp { "TCP" } else { "UDP" }.to_owned(),
+                    attempts: trace.attempts,
                 },
             );
         }
@@ -262,6 +302,7 @@ impl Snapshot {
         tcp: bool,
         request: &Message,
         domain: &str,
+        mut trace: Option<&mut Trace>,
     ) -> Result<(Vec<u8>, Message, Source)> {
         let mut reply = Message::error_msg(request.id(), request.op_code(), ResponseCode::NoError);
         reply
@@ -299,7 +340,7 @@ impl Snapshot {
                     routed,
                     error,
                 };
-                match forward(upstream, raw, request, tcp, end) {
+                match forward(upstream, raw, request, tcp, end, trace.as_deref_mut()) {
                     Ok((bytes, answer)) => {
                         if bytes.len() <= limit {
                             return Ok((bytes, answer, origin(None)));
@@ -364,29 +405,36 @@ fn write_frame(stream: &mut TcpStream, bytes: &[u8], end: Instant) -> io::Result
     stream.write_all(bytes)
 }
 
-fn forward(
+fn failure(error: &anyhow::Error) -> String {
+    // Blocking sockets report a timeout as WouldBlock on Unix and TimedOut
+    // on Windows. Do not include raw socket errors or wire data in the trace.
+    if let Some(e) = error.downcast_ref::<io::Error>() {
+        use io::ErrorKind::*;
+        match e.kind() {
+            TimedOut | WouldBlock => "上游请求超时".into(),
+            ConnectionRefused => "连接被拒绝".into(),
+            ConnectionReset => "连接被重置".into(),
+            UnexpectedEof => "TCP 响应不完整".into(),
+            NetworkUnreachable | HostUnreachable => "上游网络不可达".into(),
+            kind => format!("网络错误 · {kind:?}"),
+        }
+    } else {
+        error.to_string()
+    }
+}
+
+fn exchange(
     addr: SocketAddr,
     raw: &[u8],
     request: &Message,
     tcp: bool,
     end: Instant,
 ) -> Result<(Vec<u8>, Message)> {
-    let check = |bytes: &[u8]| -> Result<Message> {
-        let r = Message::from_vec(bytes)?;
-        ensure!(
-            r.message_type() == MessageType::Response
-                && r.op_code() == request.op_code()
-                && r.id() == request.id()
-                && r.queries() == request.queries(),
-            "mismatched DNS response"
-        );
-        ensure!(
-            r.response_code() != ResponseCode::ServFail,
-            "upstream failure"
-        );
-        Ok(r)
-    };
-    if !tcp {
+    let bytes = if tcp {
+        let mut stream = TcpStream::connect_timeout(&addr, remaining(end)?)?;
+        write_frame(&mut stream, raw, end)?;
+        read_frame(&mut stream, end)?
+    } else {
         let socket = UdpSocket::bind(if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {
@@ -399,17 +447,62 @@ fn forward(
         socket.set_read_timeout(Some(remaining(end)?))?;
         let n = socket.recv(&mut buf)?;
         buf.truncate(n);
-        let reply = check(&buf)?;
-        if !reply.truncated() {
-            return Ok((buf, reply));
-        }
-    }
-    let mut stream = TcpStream::connect_timeout(&addr, remaining(end)?)?;
-    write_frame(&mut stream, raw, end)?;
-    let bytes = read_frame(&mut stream, end)?;
-    let reply = check(&bytes)?;
-    ensure!(!reply.truncated(), "truncated TCP response");
+        buf
+    };
+    let reply = Message::from_vec(&bytes).map_err(|_| anyhow::anyhow!("无法解析上游 DNS 响应"))?;
+    ensure!(reply.id() == request.id(), "响应 ID 不匹配");
+    ensure!(
+        reply.message_type() == MessageType::Response
+            && reply.op_code() == request.op_code()
+            && reply.queries() == request.queries(),
+        "DNS 响应与请求不匹配"
+    );
+    ensure!(
+        reply.response_code() != ResponseCode::ServFail,
+        "上游返回 SERVFAIL"
+    );
+    ensure!(!tcp || !reply.truncated(), "TCP 响应仍被截断");
     Ok((bytes, reply))
+}
+
+fn forward(
+    addr: SocketAddr,
+    raw: &[u8],
+    request: &Message,
+    mut tcp: bool,
+    end: Instant,
+    mut trace: Option<&mut Trace>,
+) -> Result<(Vec<u8>, Message)> {
+    loop {
+        let started = trace.as_ref().map(|_| Instant::now());
+        let result = exchange(addr, raw, request, tcp, end);
+        if let (Some(log), Some(started)) = (trace.as_deref_mut(), started) {
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            let outcome = match &result {
+                Err(error) => failure(error),
+                Ok((_, reply)) if reply.truncated() => "UDP 响应截断，回退 TCP".to_owned(),
+                Ok((_, reply))
+                    if reply.response_code() == ResponseCode::NoError
+                        && reply.answers().is_empty() =>
+                {
+                    "NOERROR · NODATA".into()
+                }
+                Ok((_, reply)) => format!("{:?}", reply.response_code()).to_ascii_uppercase(),
+            };
+            log.record(UpstreamAttempt {
+                address: addr,
+                elapsed_us,
+                transport: if tcp { "TCP" } else { "UDP" }.into(),
+                outcome,
+            });
+        }
+        let (bytes, reply) = result?;
+        if !reply.truncated() {
+            return Ok((bytes, reply));
+        }
+        // Only a UDP result can be truncated here. Reuse the same deadline.
+        tcp = true;
+    }
 }
 
 /// Detect synthetic DNS answers without using the system resolver, user rules
@@ -433,7 +526,7 @@ pub(crate) fn probe_fake_ip(addr: SocketAddr) -> bool {
             .set_recursion_desired(true)
             .add_query(Query::query(name.clone(), RecordType::A));
         let end = deadline.min(Instant::now() + ATTEMPT / 2);
-        let (_, reply) = forward(addr, &q.to_vec().ok()?, &q, false, end).ok()?;
+        let (_, reply) = forward(addr, &q.to_vec().ok()?, &q, false, end, None).ok()?;
         let [answer] = reply.answers() else {
             return None;
         };
@@ -463,8 +556,14 @@ pub(crate) fn check_upstream(pool: &[SocketAddr]) -> Result<()> {
     let wire = q.to_vec()?;
     let end = Instant::now() + Duration::from_secs(4);
     for addr in pool {
-        if let Ok((_, reply)) = forward(*addr, &wire, &q, false, end.min(Instant::now() + ATTEMPT))
-            && reply.response_code() == ResponseCode::NoError
+        if let Ok((_, reply)) = forward(
+            *addr,
+            &wire,
+            &q,
+            false,
+            end.min(Instant::now() + ATTEMPT),
+            None,
+        ) && reply.response_code() == ResponseCode::NoError
         {
             return Ok(());
         }
@@ -776,6 +875,10 @@ mod tests {
             ResponseCode::ServFail
         );
         assert_eq!(logs.list()[0].source, expected);
+        let failed = logs.list().remove(0);
+        assert_eq!(failed.attempts.len(), 1);
+        assert_eq!(failed.attempts[0].address, private.addrs()[0]);
+        assert!(failed.attempts[0].outcome.contains("SERVFAIL"));
         assert_eq!(private_logs.counters().0, 2);
         assert_eq!(fallback_logs.counters().0, 0);
         let mut looping = p.clone();
@@ -853,6 +956,7 @@ mod tests {
         let logs = QueryLogs::default();
         logs.set_enabled(true);
         let expected = pool[1].to_string();
+        let wrong = pool[0];
         let server = Server::start_with_logs(
             &["127.0.0.1:0".parse().unwrap()],
             profile(""),
@@ -869,6 +973,93 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].source, expected);
         assert_eq!(rows[0].result, "NXDOMAIN");
+        let row = &rows[0];
+        assert_eq!(row.transport, "UDP");
+        let [bad, short, answer] = row.attempts.as_slice() else {
+            panic!("{row:?}")
+        };
+        assert_eq!(bad.address, wrong);
+        assert!(bad.outcome.contains("ID 不匹配"));
+        assert_eq!(short.address.to_string(), expected);
+        assert_eq!(short.transport, "UDP");
+        assert!(short.outcome.contains("回退 TCP"));
+        assert_eq!(answer.transport, "TCP");
+        assert_eq!(answer.address, short.address);
+        assert_eq!(answer.outcome, "NXDOMAIN");
+        assert!(row.elapsed_us >= bad.elapsed_us + short.elapsed_us + answer.elapsed_us);
+        assert_eq!(row.elapsed_us / 1000, row.elapsed_ms);
+    }
+
+    #[test]
+    fn timeout_is_retained_after_successful_retry() {
+        let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = ["127.0.0.1:0".parse().unwrap()];
+        let good = Server::start(&local, profile("192.0.2.9 one.dev.test"), vec![]).unwrap();
+        let logs = QueryLogs::default();
+        logs.set_enabled(true);
+        let server = Server::start_with_logs(
+            &local,
+            profile(""),
+            vec![silent.local_addr().unwrap(), good.addrs()[0]],
+            logs.clone(),
+        )
+        .unwrap();
+        let addr = server.addrs()[0];
+        assert_eq!(
+            ask(addr, RecordType::A, false).response_code(),
+            ResponseCode::NoError
+        );
+        let row = logs.list().remove(0);
+        assert_eq!(row.attempts.len(), 2);
+        assert!(row.attempts[0].outcome.contains("超时"));
+        assert_eq!(row.attempts[1].outcome, "NOERROR");
+        assert_eq!(row.source, good.addrs()[0].to_string());
+        server.update(profile(""), good.addrs().to_vec()).unwrap();
+        ask(addr, RecordType::A, true);
+        let row = logs.list().remove(0);
+        assert_eq!(row.transport, "TCP");
+        assert_eq!(row.attempts.len(), 1);
+        assert_eq!(row.attempts[0].transport, "TCP");
+    }
+
+    #[test]
+    fn legacy_logs_and_bounded_trace_payload() {
+        let mut row: QueryLog = serde_json::from_value(serde_json::json!({
+            "timestamp_ms":0,"domain":"a.test","qtype":"A","source":"本地规则",
+            "result":"NOERROR","elapsed_ms":0,"profile":"Default"
+        }))
+        .unwrap();
+        assert!(row.attempts.is_empty());
+        assert!(row.transport.is_empty());
+        assert_eq!(row.elapsed_us, 0);
+
+        let mut trace = Trace::default();
+        let address: SocketAddr = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535"
+            .parse()
+            .unwrap();
+        for i in 0..MAX_ATTEMPTS + 3 {
+            trace.record(UpstreamAttempt {
+                address,
+                elapsed_us: u64::MAX - i as u64,
+                transport: "TCP".to_owned(),
+                outcome: "网络错误 · ConnectionRefused".to_owned(),
+            });
+        }
+        assert_eq!(trace.omitted, 3);
+        assert_eq!(trace.attempts.len(), MAX_ATTEMPTS);
+        assert_eq!(trace.attempts.first().unwrap().elapsed_us, u64::MAX);
+        assert_eq!(
+            trace.attempts.last().unwrap().elapsed_us,
+            u64::MAX - (MAX_ATTEMPTS + 2) as u64
+        );
+        row.attempts = trace.attempts;
+        row.transport = "UDP".to_owned();
+        row.profile = "\u{1}".repeat(256);
+        row.domain = "\\000".repeat(255);
+        row.result = "f".repeat(640);
+        row.source = format!("分流 · {address}");
+        let size = serde_json::to_vec(&row).unwrap().len();
+        assert!((size + 1) * LOG_CAPACITY + 2 < 8 * 1024 * 1024);
     }
 
     #[test]
@@ -899,6 +1090,8 @@ mod tests {
         assert_eq!(entries[1].profile, "test");
         assert_eq!(entries[1].domain, "one.dev.test");
         assert_eq!(entries[1].source, "本地规则");
+        assert!(entries[1].attempts.is_empty());
+        assert_eq!(entries[1].transport, "TCP");
         assert!(entries[1].result.contains("192.0.2.1"));
         logs.set_enabled(false);
         assert!(logs.list().is_empty());
