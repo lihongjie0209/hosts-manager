@@ -125,9 +125,12 @@ impl Desktop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(5))
                     .await;
-                let Ok(snapshot) =
-                    this.update(cx, |s, _| s.manager.clone().map(|m| (s.generation, m)))
-                else {
+                let Ok(snapshot) = this.update(cx, |s, _| {
+                    s.manager
+                        .as_ref()
+                        .filter(|m| m.managed)
+                        .map(|m| (s.generation, m.clone()))
+                }) else {
                     break;
                 };
                 let Some((generation, mut manager)) = snapshot else {
@@ -146,7 +149,8 @@ impl Desktop {
                         if s.generation != generation {
                             return;
                         }
-                        let offline = result.is_err();
+                        let offline =
+                            result.is_err() || refreshed.network.starts_with("后台已退出");
                         if offline != s.offline {
                             s.offline = offline;
                             cx.notify();
@@ -231,6 +235,9 @@ impl Desktop {
         cx: &mut Context<Self>,
         action: impl FnOnce(&mut Manager) -> Result<()> + Send + 'static,
     ) {
+        if self.offline {
+            return;
+        }
         let Some(mut manager) = self.manager.take() else {
             return;
         };

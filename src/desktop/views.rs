@@ -69,7 +69,7 @@ fn nav(cx: &Context<Desktop>, id: &'static str, text: &'static str, page: Page) 
 
 impl Desktop {
     fn sidebar(&self, m: &Manager, cx: &Context<Self>) -> Div {
-        let locked = self.page != Page::Rules;
+        let locked = self.page != Page::Rules || self.offline;
         let mut list = col()
             .gap_1()
             .id("profiles")
@@ -184,7 +184,9 @@ impl Desktop {
 
     fn header(&self, m: &Manager, cx: &Context<Self>) -> Div {
         let running = m.enabled && !self.offline;
-        let status = if self.offline {
+        let status = if m.network.starts_with("后台已退出") {
+            m.network.clone()
+        } else if self.offline {
             "无法连接后台，运行状态未知".to_owned()
         } else if !m.managed {
             "未接管，使用系统 Hosts".to_owned()
@@ -269,7 +271,7 @@ impl Desktop {
             .when(!m.managed, |e| {
                 e.child(nav(cx, "takeover", "接管并启用", Page::Takeover).primary())
             })
-            .when(m.managed, |e| {
+            .when(m.managed && !self.offline, |e| {
                 e.when(self.selected != 0 && !active, |e| {
                     e.child(nav(cx, "delete", "删除", Page::Delete).ghost())
                 })
@@ -426,15 +428,17 @@ impl Desktop {
             .child(table)
     }
 
-    fn rule_row(&self, index: usize, cx: &Context<Self>) -> Option<Div> {
+    fn rule_row(&self, index: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let m = self.manager.as_ref()?;
         let r = m.config.profiles[self.selected].rules.get(index)?;
+        let details = format!("{}\n{}\n{}", r.domain, r.ip, r.comment);
         let cell = if m.managed {
             row().justify_center().child(
                 Switch::new(("rule", index))
                     .accessibility_label(r.domain.clone())
                     .small()
                     .checked(r.enabled)
+                    .disabled(self.offline)
                     .on_change(cx.listener(move |s, on: &bool, _, cx| {
                         if let Some(m) = &s.manager {
                             let mut c = m.config.clone();
@@ -456,6 +460,10 @@ impl Desktop {
         };
         Some(
             row()
+                .id(("rule-row", index))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(details.clone()).build(window, cx)
+                })
                 .w_full()
                 .px_4()
                 .h(px(44.))
@@ -570,7 +578,7 @@ impl Desktop {
                         e.child(
                             Button::new("confirm")
                                 .label(submit)
-                                .disabled(self.stale_form)
+                                .disabled(self.stale_form || self.offline)
                                 .when(danger, |b| b.danger())
                                 .when(!danger, |b| b.primary())
                                 .on_click(cx.listener(|s, _, _, cx| s.confirm(cx))),
