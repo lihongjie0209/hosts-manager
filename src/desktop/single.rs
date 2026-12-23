@@ -1,11 +1,15 @@
-use super::views::{BORDER, RED, col, grow, heading, hint, label, row};
+use super::views::{BORDER, RED, col, grow, hint, label, row};
 use super::*;
 use crate::{Rule, Target, rules};
 use anyhow::Context as _;
 use gpui_kit::{
-    component::{Disableable, IconName, button::*, input::Input, switch::Switch},
+    component::{Disableable, Sizable, button::*, input::Input, switch::Switch},
     prelude::FluentBuilder,
 };
+
+const ACCENT: u32 = 0x007c68;
+const GRAPHITE: u32 = 0x212b2a;
+const SECONDARY: u32 = 0x596865;
 
 pub(super) struct Form {
     profile: String,
@@ -139,7 +143,7 @@ impl Desktop {
             ip: input("192.0.2.10 或 2001:db8::10", ip),
             servers: input("10.0.0.1, 10.0.0.2:5353", servers),
             comment: input(
-                "可选，记录规则用途",
+                "可选",
                 original
                     .as_ref()
                     .map(|r| r.comment.clone())
@@ -150,9 +154,54 @@ impl Desktop {
             deleting: false,
             original,
         };
+        // Input events update the unsaved indicator without waiting for service polling.
+        for field in [&form.domain, &form.ip, &form.servers, &form.comment] {
+            cx.subscribe(field, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         w.focus(&form.domain.read(cx).focus_handle(cx), cx);
         self.single = Some(form);
         self.open(Page::Single, w, cx);
+    }
+
+    pub(super) fn single_index(&self) -> Option<usize> {
+        self.single
+            .as_ref()
+            .filter(|_| self.page == Page::Single)?
+            .index
+    }
+
+    pub(super) fn prefill_domain(
+        &mut self,
+        domain: String,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = self
+            .single
+            .as_ref()
+            .filter(|f| self.page == Page::Single && f.index.is_none())
+        else {
+            return;
+        };
+        if domain.trim().is_empty() || !form.domain.read(cx).value().is_empty() {
+            return;
+        }
+        form.domain.update(cx, |field, cx| {
+            field.set_value(domain.trim().to_owned(), w, cx)
+        });
+        w.focus(&form.ip.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    pub(super) fn save_single_shortcut(&mut self, cx: &mut Context<Self>) {
+        if self.single.as_ref().is_some_and(|f| !f.deleting) {
+            self.confirm_single(cx);
+        }
     }
 
     pub(super) fn single_dirty(&self, cx: &App) -> bool {
@@ -207,10 +256,80 @@ impl Desktop {
         }
     }
 
-    pub(super) fn single_view(&self, _: &Manager, cx: &Context<Self>) -> Div {
-        let Some(f) = &self.single else {
-            return div();
+    fn single_fields(&self, f: &Form, cx: &Context<Self>) -> Div {
+        let mut mode = row().gap_1().p(px(3.)).rounded_md().bg(rgb(0xeff3f2));
+        for (forward, id, name) in [
+            (false, "ip-mode", "固定 IP"),
+            (true, "dns-mode", "上游 DNS"),
+        ] {
+            let selected = forward == f.forward;
+            mode = mode.child(
+                Button::new(id)
+                    .small()
+                    .ghost()
+                    .flex_1()
+                    .aria_selected(selected)
+                    .label(name)
+                    .when(selected, |b| {
+                        b.bg(rgb(0xffffff))
+                            .text_color(rgb(ACCENT))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!selected, |b| b.text_color(rgb(SECONDARY)))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if let Some(f) = &mut s.single {
+                            f.forward = forward;
+                            s.error = None;
+                            let input = if forward { &f.servers } else { &f.ip };
+                            w.focus(&input.read(cx).focus_handle(cx), cx);
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        let field = |name: &'static str, input: &Entity<InputState>| {
+            col()
+                .gap_1()
+                .child(label(name))
+                .child(Input::new(input).aria_label(name))
         };
+        let note = |text: &'static str| {
+            hint(text)
+                .text_size(px(12.))
+                .line_height(px(17.))
+                .text_color(rgb(SECONDARY))
+        };
+        col()
+            .flex_none()
+            .gap_3()
+            .child(field("域名", &f.domain).child(note("*.example.com 仅匹配子域名。")))
+            .child(mode)
+            .child(if f.forward {
+                field("上游 DNS 地址", &f.servers)
+                    .child(note("逗号分隔，按填写顺序尝试。默认端口 53。"))
+            } else {
+                field("IP 地址", &f.ip).child(note("填写一个 IPv4 或 IPv6 地址。"))
+            })
+            .child(field("备注", &f.comment))
+            .child(
+                row().child(label("启用规则")).child(grow()).child(
+                    Switch::new("single-enabled")
+                        .small()
+                        .color(rgb(ACCENT))
+                        .checked(f.enabled)
+                        .accessibility_label("启用规则")
+                        .on_change(cx.listener(|s, on: &bool, _, cx| {
+                            if let Some(f) = &mut s.single {
+                                f.enabled = *on;
+                                cx.notify();
+                            }
+                        })),
+                ),
+            )
+    }
+
+    pub(super) fn single_view(&self, _: &Manager, cx: &Context<Self>) -> Div {
+        let Some(f) = &self.single else { return div() };
         let locked = self.offline || self.stale_form;
         let title = if f.deleting {
             "删除规则"
@@ -219,16 +338,47 @@ impl Desktop {
         } else {
             "新增规则"
         };
+        let header = col()
+            .flex_none()
+            .px_4()
+            .py_3()
+            .gap_0p5()
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                row()
+                    .child(label(title).text_size(px(16.)).line_height(px(22.)))
+                    .child(grow())
+                    .when(self.single_dirty(cx) && !f.deleting, |e| {
+                        e.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                            .child(hint("未保存").text_size(px(12.)).text_color(rgb(ACCENT)))
+                    }),
+            )
+            .child(
+                hint(f.profile.clone())
+                    .truncate()
+                    .text_color(rgb(SECONDARY))
+                    .text_size(px(12.)),
+            );
         let mut body = col()
             .id("single-body")
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(0xffffff))
-            .p_4()
-            .rounded_lg()
             .overflow_y_scroll()
             .flex_1()
-            .min_h_0();
+            .min_h_0()
+            .px_4()
+            .py_3()
+            .gap_2();
+        if locked {
+            body = body.child(
+                hint(if self.stale_form {
+                    "配置已变化，请复制所需内容后重新编辑。"
+                } else {
+                    "后台未连接，暂时无法保存。"
+                })
+                .text_color(rgb(RED))
+                .flex_none(),
+            );
+        }
         if f.deleting
             && let Some(rule) = &f.original
         {
@@ -236,122 +386,67 @@ impl Desktop {
                 col()
                     .flex_none()
                     .gap_2()
-                    .rounded_lg()
-                    .bg(rgb(0xfff1f0))
-                    .p_4()
-                    .child(label("确认删除这条规则？删除后无法撤销。").text_color(rgb(RED)))
+                    .child(label("确认删除这条规则？").text_color(rgb(RED)))
                     .child(rule.domain.clone())
-                    .child(fields::format_target(&rule.target)),
+                    .child(fields::format_target(&rule.target))
+                    .child(hint("删除后无法撤销。")),
             );
         } else {
-            let mut mode = row().child(label("解析方式")).child(div().w_2());
-            for (forward, id, name) in [
-                (false, "ip-mode", "固定 IP"),
-                (true, "dns-mode", "DNS 分流"),
-            ] {
-                mode = mode.child(
-                    Button::new(id)
-                        .w(px(114.))
-                        .label(name)
-                        .when(f.forward == forward, |b| b.primary().icon(IconName::Check))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(f) = &mut s.single {
-                                f.forward = forward;
-                                s.error = None;
-                                cx.notify();
-                            }
-                        })),
-                );
-            }
-            body = body.child(col().gap_4().flex_none()
-                .child(col().gap_2().child(label("域名")).child(Input::new(&f.domain))
-                    .child(hint("通配符 *.example.com 匹配所有层级的子域名，不包括 example.com 本身。")))
-                .child(mode)
-                .child(if f.forward {
-                    col().gap_2().child(label("上游 DNS 地址")).child(Input::new(&f.servers))
-                        .child(hint("多个地址用逗号分隔，默认端口 53。指定 IPv6 端口时使用 [2001:db8::1]:5353。"))
-                } else {
-                    col().gap_2().child(label("IP 地址")).child(Input::new(&f.ip))
-                        .child(hint("填写一个 IPv4 或 IPv6 地址。同一域名可添加多条固定 IP 规则。"))
-                })
-                .child(col().gap_2().child(label("备注")).child(Input::new(&f.comment))));
+            body = body.child(self.single_fields(f, cx));
         }
-        col()
-            .flex_1()
-            .min_h_0()
-            .p_6()
-            .gap_4()
-            .child(
-                row()
-                    .flex_none()
-                    .child(heading(title))
-                    .child(grow().truncate().child(hint(f.profile.clone())))
-                    .when(!f.deleting, |e| {
-                        e.child("启用规则").child(
-                            Switch::new("single-enabled")
-                                .checked(f.enabled)
-                                .accessibility_label("启用规则")
-                                .on_change(cx.listener(|s, on: &bool, _, cx| {
-                                    if let Some(f) = &mut s.single {
-                                        f.enabled = *on;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    }),
-            )
-            .when(locked, |e| {
+        let footer = row()
+            .flex_none()
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .p_3()
+            .when(f.index.is_some() && !f.deleting, |e| {
                 e.child(
-                    hint(if self.stale_form {
-                        "配置已变化，请复制需要保留的内容，取消后重新编辑。"
-                    } else {
-                        "无法连接后台，暂时不能保存。"
-                    })
-                    .text_color(rgb(RED)),
+                    Button::new("delete-rule")
+                        .ghost()
+                        .label("删除")
+                        .text_color(rgb(RED))
+                        .disabled(locked)
+                        .on_click(cx.listener(|s, _, _, cx| s.mark_delete(true, cx))),
                 )
             })
-            .child(body)
+            .child(grow())
             .child(
-                row()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .pt_4()
-                    .when(f.index.is_some() && !f.deleting, |e| {
-                        e.child(
-                            Button::new("delete-rule")
-                                .ghost()
-                                .label("删除规则")
-                                .text_color(rgb(RED))
-                                .disabled(locked)
-                                .on_click(cx.listener(|s, _, _, cx| s.mark_delete(true, cx))),
-                        )
-                    })
-                    .child(grow())
-                    .child(
-                        Button::new("cancel-single")
-                            .label(if f.deleting { "返回编辑" } else { "取消" })
-                            .on_click(cx.listener(|s, _, w, cx| {
-                                if s.single.as_ref().is_some_and(|f| f.deleting) {
-                                    s.mark_delete(false, cx)
-                                } else {
-                                    s.navigate(Page::Rules, w, cx)
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("save-single")
-                            .label(if f.deleting {
-                                "确认删除"
-                            } else {
-                                "保存规则"
-                            })
-                            .disabled(locked)
-                            .when(f.deleting, |b| b.danger())
-                            .when(!f.deleting, |b| b.primary())
-                            .on_click(cx.listener(|s, _, _, cx| s.confirm(cx))),
-                    ),
+                Button::new("cancel-single")
+                    .label(if f.deleting { "返回编辑" } else { "取消" })
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        if s.single.as_ref().is_some_and(|f| f.deleting) {
+                            s.mark_delete(false, cx)
+                        } else {
+                            s.navigate(Page::Rules, w, cx)
+                        }
+                    })),
             )
+            .child(
+                Button::new("save-single")
+                    .label(if f.deleting {
+                        "确认删除"
+                    } else {
+                        "保存   Ctrl+S"
+                    })
+                    .disabled(locked)
+                    .when(f.deleting, |b| b.danger())
+                    .when(!f.deleting, |b| b.primary().bg(rgb(ACCENT)))
+                    .on_click(cx.listener(|s, _, _, cx| s.confirm(cx))),
+            );
+        col()
+            .w(px(318.))
+            .flex_none()
+            .h_full()
+            .min_h(px(470.))
+            .bg(rgb(0xffffff))
+            .text_color(rgb(GRAPHITE))
+            .text_size(px(13.))
+            .line_height(px(18.))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .child(header)
+            .child(body)
+            .child(footer)
     }
 }
 
