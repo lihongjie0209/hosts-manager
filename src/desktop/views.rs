@@ -1,3 +1,4 @@
+mod network;
 use super::*;
 use gpui_kit::{
     component::{
@@ -173,6 +174,12 @@ impl Desktop {
                         .disabled(locked),
                 )
             })
+            .child(
+                nav(cx, "adapters", "网卡接管", Page::Adapters)
+                    .icon(IconName::Network)
+                    .ghost()
+                    .disabled(locked),
+            )
             .when(!m.managed, |e| {
                 e.child(
                     nav(cx, "original", "查看原始文件", Page::Original)
@@ -491,6 +498,7 @@ impl Desktop {
     fn form_page(&self, m: &Manager, cx: &Context<Self>) -> Div {
         let (title, submit) = match self.page {
             Page::Original => ("原始 Hosts 文件", ""),
+            Page::Adapters => ("网卡接管", if m.enabled { "" } else { "保存选择" }),
             Page::Takeover => ("确认接管系统 Hosts", "确认接管并启用"),
             Page::Create => ("新建配置", "创建配置"),
             Page::Edit => ("编辑配置", "保存配置"),
@@ -506,6 +514,7 @@ impl Desktop {
             .min_h_0()
             .gap_3();
         match self.page {
+            Page::Adapters => body=body.child(self.adapter_settings(m,cx)),
             Page::Takeover => {
                 let summary = if m.sandbox {
                     "仅模拟备份、导入及重置，系统文件和网卡保持不变。"
@@ -518,8 +527,7 @@ impl Desktop {
                     let warning="Windows 和 macOS 重启前请先暂停服务。意外断电后请重新打开程序恢复 DNS。";
                     body=body.child(hint(warning).text_color(rgb(0x914000)));
                 }
-                body=body.child(label("网络与原上游"))
-                    .child(div().bg(rgb(SOFT)).p_3().rounded_lg().when(m.network.starts_with("暂不可接管"), |e| e.text_color(rgb(RED))).child(m.network.clone()))
+                body=body.child(self.takeover_targets(m,cx))
                     .child(label("重置后的 Hosts 文件"))
                     .child(mono().bg(rgb(SOFT)).p_3().rounded_lg().child(m.baseline.clone()));
                 if !m.report.errors.is_empty(){
@@ -583,7 +591,11 @@ impl Desktop {
             Page::Rules => unreachable!(),
         }
         let danger = matches!(self.page, Page::Delete | Page::Undo);
-        let blocked = self.page == Page::Takeover && m.network.starts_with("暂不可接管");
+        let blocked = match self.page {
+            Page::Takeover => m.network.starts_with("暂不可接管"),
+            Page::Adapters => m.enabled || self.selection.policy(&m.adapters).is_none(),
+            _ => false,
+        };
         col()
             .flex_1()
             .min_h_0()
@@ -609,6 +621,7 @@ impl Desktop {
                         "cancel",
                         match self.page {
                             Page::Original => "返回",
+                            Page::Adapters if m.enabled => "返回",
                             Page::Takeover => "暂不接管",
                             _ => "取消",
                         },
