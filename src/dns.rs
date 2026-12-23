@@ -382,6 +382,47 @@ fn forward(
     Ok((bytes, reply))
 }
 
+/// Detect synthetic DNS answers without using the system resolver, user rules
+/// or query logs. A fixed sinkhole or an ambiguous response is insufficient.
+#[cfg(any(windows, test))]
+pub(crate) fn probe_fake_ip(addr: SocketAddr) -> bool {
+    use hickory_proto::{op::Query, rr::Name};
+    let ip = addr.ip().to_canonical();
+    if addr.port() == 0
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip == std::net::Ipv4Addr::BROADCAST
+    {
+        return false;
+    }
+    let deadline = Instant::now() + ATTEMPT;
+    let probe = |nonce: u64| {
+        let name = Name::from_ascii(format!("hm-{nonce:016x}.test.")).ok()?;
+        let mut q = Message::new();
+        q.set_id(rand::random())
+            .set_recursion_desired(true)
+            .add_query(Query::query(name.clone(), RecordType::A));
+        let end = deadline.min(Instant::now() + ATTEMPT / 2);
+        let (_, reply) = forward(addr, &q.to_vec().ok()?, &q, false, end).ok()?;
+        let [answer] = reply.answers() else {
+            return None;
+        };
+        if reply.response_code() != ResponseCode::NoError
+            || answer.name() != &name
+            || answer.dns_class() != DNSClass::IN
+        {
+            return None;
+        }
+        match answer.data() {
+            RData::A(A(ip)) if matches!(ip.octets(), [198, 18 | 19, _, _]) => Some(*ip),
+            _ => None,
+        }
+    };
+    let [a, b] = rand::random::<[u64; 2]>();
+    let second = if b == a { b ^ 1 } else { b };
+    matches!((probe(a),probe(second)), (Some(x),Some(y)) if x != y)
+}
+
 // Probe the root NS set, so no user domain is sent during activation.
 pub(crate) fn check_upstream(pool: &[SocketAddr]) -> Result<()> {
     use hickory_proto::{op::Query, rr::Name};
@@ -658,10 +699,46 @@ mod tests {
     }
 
     #[test]
+    fn detects_only_distinct_synthetic_answers_for_random_test_names() {
+        for (ips, expected) in [
+            (["198.18.0.1", "198.19.255.254"], true),
+            (["198.18.0.1", "198.18.0.1"], false),
+            (["198.18.0.1", "198.20.0.1"], false),
+            (["192.0.2.1", "192.0.2.2"], false),
+        ] {
+            let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+            udp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let addr = udp.local_addr().unwrap();
+            let upstream = thread::spawn(move || {
+                let mut buf = [0; 512];
+                let mut previous = None;
+                for ip in ips {
+                    let (len, peer) = udp.recv_from(&mut buf).unwrap();
+                    let mut msg = Message::from_vec(&buf[..len]).unwrap();
+                    let query = msg.query().unwrap();
+                    assert_eq!(query.query_type(), RecordType::A);
+                    let name = query.name().clone();
+                    assert!(is_probe(name.to_ascii().trim_end_matches('.')));
+                    assert_ne!(previous.replace(name.clone()), Some(name.clone()));
+                    msg.set_message_type(MessageType::Response)
+                        .add_answer(Record::from_rdata(
+                            name,
+                            5,
+                            RData::A(A(ip.parse().unwrap())),
+                        ));
+                    udp.send_to(&msg.to_vec().unwrap(), peer).unwrap();
+                }
+            });
+            let detected = probe_fake_ip(addr);
+            upstream.join().unwrap();
+            assert_eq!(detected, expected);
+        }
+    }
+
+    #[test]
     fn reject_wrong_id_then_retry_truncated_response_over_tcp() {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (udp, tcp) = bind_pair("127.0.0.1:0".parse().unwrap()).unwrap();
         let bad = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let tcp = TcpListener::bind(udp.local_addr().unwrap()).unwrap();
         let pool = vec![bad.local_addr().unwrap(), udp.local_addr().unwrap()];
         let upstream = thread::spawn(move || {
             let mut raw = [0; 512];
