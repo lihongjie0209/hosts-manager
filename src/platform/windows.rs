@@ -6,6 +6,8 @@ pub(super) struct Link {
     pub(super) guid: String,
     #[serde(default)]
     pub(super) tunnel: bool,
+    #[serde(skip)]
+    point: Option<std::net::Ipv4Addr>,
     name: String,
     families: Vec<Family>,
 }
@@ -55,6 +57,8 @@ struct Discovered {
     smart: bool,
     #[serde(default)]
     tunnel: bool,
+    #[serde(default)]
+    point: Option<std::net::Ipv4Addr>,
     // Decode separately so even an unparseable address (e.g. scoped IPv6)
     // only disables this adapter and leaves the rest of the list intact.
     families: serde_json::Value,
@@ -79,6 +83,7 @@ fn candidates(json: &str) -> Result<Vec<Candidate<Link>>> {
                     Some(Link {
                         guid: item.guid,
                         tunnel: item.tunnel,
+                        point: item.point,
                         name: item.name,
                         families,
                     })
@@ -97,8 +102,33 @@ fn candidates(json: &str) -> Result<Vec<Candidate<Link>>> {
         .collect())
 }
 
+// Windows can drop a tunnel's transient DNS setting after a reset. Check
+// only the opposite usable host on a verified /30 tunnel, never scan a subnet.
+// Keep the real DNS family snapshots unchanged for rollback.
+fn fill_peer(c: &mut Candidate<Link>, probe: impl FnOnce(SocketAddr) -> bool) {
+    let Some(link) = &c.link else { return };
+    if !link.tunnel || !c.ips.is_empty() || !link.families.iter().any(|f| f.version == 4 && f.auto)
+    {
+        return;
+    }
+    let Some(ip) = link.point else { return };
+    let [198, 18 | 19, _, last] = ip.octets() else {
+        return;
+    };
+    if !matches!(last & 3, 1 | 2) {
+        return;
+    }
+    let peer = IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip) ^ 3));
+    if probe(SocketAddr::new(peer, 53)) {
+        c.ips.push(peer)
+    }
+}
 pub(super) fn discover() -> Result<Vec<Candidate<Link>>> {
-    candidates(&ps(&format!("$snapshot=$null;{SCRIPT}"))?)
+    let mut items = candidates(&ps(&format!("$snapshot=$null;{SCRIPT}"))?)?;
+    for item in &mut items {
+        fill_peer(item, crate::dns::probe_fake_ip)
+    }
+    Ok(items)
 }
 
 pub(super) fn promote(candidates: &mut [Candidate<Link>]) -> Option<SocketAddr> {
@@ -191,6 +221,7 @@ pub(super) fn reuse(current: &mut Candidate<Link>, old: &Link) -> Result<bool> {
         .flat_map(|f| f.servers.iter().copied())
         .collect();
     current.link = Some(restored);
+    fill_peer(current, crate::dns::probe_fake_ip);
     Ok(owned)
 }
 
@@ -223,6 +254,16 @@ pub(super) fn flush() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn transient_tunnel_dns_requires_verified_peer() {
+        let mut item=candidates(r#"[{"name":"Mihomo","guid":"a","smart":false,"tunnel":true,"point":"198.18.12.5","families":[{"version":4,"servers":[],"auto":true}]}]"#).unwrap().remove(0);
+        fill_peer(&mut item, |_| false);
+        assert!(item.ips.is_empty());
+        fill_peer(&mut item, |a| a.to_string() == "198.18.12.6:53");
+        assert_eq!(item.ips[0].to_string(), "198.18.12.6");
+        assert!(item.link.unwrap().families[0].servers.is_empty());
+    }
+
     #[test]
     fn discovery_isolates_bad_adapters() {
         assert!(candidates("[]").unwrap().is_empty());
@@ -324,4 +365,14 @@ mod tests {
         assert!(!reuse(&mut partial, &old).unwrap());
         assert_eq!(partial.ips[0].to_string(), "192.0.2.1");
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires a running Windows Mihomo TUN with Fake-IP"]
+fn live_mihomo_discovery_read_only() {
+    let (network, _) = super::inspect(false, Policy::Smart);
+    assert!(network.proxy.is_some(), "{}", network.summary);
+    assert_eq!(network.defaults, vec![network.proxy.unwrap()]);
+    println!("{}", network.summary);
 }

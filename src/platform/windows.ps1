@@ -53,6 +53,11 @@ if ($null -eq $snapshot) {
             families=$null
         }
         try {
+            if ($adapter.tunnel) {
+                $points = @(Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 |
+                    Where-Object { $_.PrefixLength -eq 30 -and $_.AddressState -eq 'Preferred' })
+                if ($points.Count -eq 1) { $adapter.point = $points[0].IPAddress }
+            }
             $adapter.families = @(foreach ($v in 4,6) {
                 $key = "$($nic.ifIndex):IPv$v"
                 if (!$enabled[$key]) { continue }
