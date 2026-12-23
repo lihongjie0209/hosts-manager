@@ -316,7 +316,8 @@ impl Desktop {
         let Some(m) = self.manager.as_ref() else {
             return;
         };
-        if self.stale_form {
+        if self.stale_form || (self.page == Page::Takeover && m.network.starts_with("暂不可接管"))
+        {
             return;
         }
         match self.page {
