@@ -124,7 +124,9 @@ impl Desktop {
         let changed = previous.config != manager.config;
         match self.page {
             Page::Settings => self.stale_form |= previous.settings != manager.settings,
-            Page::Edit | Page::Create | Page::Global => self.stale_form |= replaced || changed,
+            Page::Edit | Page::Single | Page::Create | Page::Global => {
+                self.stale_form |= replaced || changed
+            }
             Page::Adapters
                 if previous.policy == manager.policy && !replaced && !manager.enabled => {}
             Page::Logs => {}

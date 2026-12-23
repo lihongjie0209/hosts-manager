@@ -1,5 +1,6 @@
 mod activity;
 mod network;
+mod shell;
 use super::*;
 use gpui_kit::{
     component::{
@@ -11,31 +12,31 @@ use gpui_kit::{
     prelude::FluentBuilder,
 };
 
-const INK: u32 = 0x182230;
-const MUTED: u32 = 0x475467;
-const SOFT: u32 = 0xf8fafc;
-const BORDER: u32 = 0xe4e9ef;
-const BLUE: u32 = 0x1d4ed8;
-const SELECTED: u32 = 0xe7efff;
-const GREEN: u32 = 0x067647;
-const RED: u32 = 0xb42318;
+pub(super) const INK: u32 = 0x192942;
+pub(super) const MUTED: u32 = 0x52647e;
+pub(super) const SOFT: u32 = 0xf4f7fc;
+pub(super) const BORDER: u32 = 0xdde5f0;
+pub(super) const BLUE: u32 = 0x315ad8;
+const SELECTED: u32 = 0xe9f0ff;
+const GREEN: u32 = 0x08755e;
+pub(super) const RED: u32 = 0xb42318;
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div().flex().items_center().gap_2()
 }
-fn col() -> Div {
+pub(super) fn col() -> Div {
     div().flex().flex_col()
 }
-fn grow() -> Div {
+pub(super) fn grow() -> Div {
     div().flex_1().min_w_0()
 }
-fn hint(text: impl Into<SharedString>) -> Div {
+pub(super) fn hint(text: impl Into<SharedString>) -> Div {
     div()
         .text_color(rgb(MUTED))
         .text_size(px(13.))
         .child(text.into())
 }
-fn label(text: impl Into<SharedString>) -> Div {
+pub(super) fn label(text: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
 fn mono() -> Div {
@@ -47,7 +48,7 @@ fn mono() -> Div {
         "monospace"
     })
 }
-fn heading(text: impl Into<SharedString>) -> Div {
+pub(super) fn heading(text: impl Into<SharedString>) -> Div {
     label(text)
         .text_size(px(22.))
         .line_height(px(32.))
@@ -66,216 +67,10 @@ fn badge(text: &'static str, fg: u32, bg: u32) -> Div {
 fn nav(cx: &Context<Desktop>, id: &'static str, text: &'static str, page: Page) -> Button {
     Button::new(id)
         .label(text)
-        .on_click(cx.listener(move |s, _, w, cx| s.open(page, w, cx)))
+        .on_click(cx.listener(move |s, _, w, cx| s.navigate(page, w, cx)))
 }
 
 impl Desktop {
-    fn sidebar(&self, m: &Manager, cx: &Context<Self>) -> Div {
-        let locked = self.page != Page::Rules || self.offline;
-        let mut list = col()
-            .gap_1()
-            .id("profiles")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll();
-        for (i, p) in m.config.profiles.iter().enumerate() {
-            let selected = i == self.selected;
-            let active = i == m.config.active && m.managed && !self.offline;
-            list = list.child(
-                row()
-                    .id(("profile", i))
-                    .h(px(40.))
-                    .flex_none()
-                    .rounded_lg()
-                    .px_3()
-                    .when(!locked, |item| {
-                        item.cursor_pointer()
-                            .hover(|e| e.bg(rgb(0xedf1f7)))
-                            .on_click(cx.listener(move |s, _, w, cx| {
-                                s.selected = i;
-                                s.error = None;
-                                s.search.update(cx, |field, cx| field.set_value("", w, cx));
-                                cx.notify();
-                            }))
-                    })
-                    .when(selected, |e| {
-                        e.bg(rgb(SELECTED))
-                            .text_color(rgb(BLUE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .child(
-                        Icon::new(if i == 0 {
-                            IconName::HardDrive
-                        } else {
-                            IconName::Folder
-                        })
-                        .small(),
-                    )
-                    .child(grow().truncate().child(p.name.clone()))
-                    .when(active, |e| {
-                        e.child(if m.enabled {
-                            badge("生效", GREEN, 0xd1fadf)
-                        } else {
-                            badge("待启用", MUTED, 0xe4e7ec)
-                        })
-                    }),
-            );
-        }
-        col()
-            .w(px(224.))
-            .flex_none()
-            .h_full()
-            .bg(rgb(SOFT))
-            .border_r_1()
-            .border_color(rgb(BORDER))
-            .px_3()
-            .pb_3()
-            .gap_2()
-            .child(
-                row()
-                    .h(px(64.))
-                    .flex_none()
-                    .px_2()
-                    .child(
-                        row()
-                            .justify_center()
-                            .bg(rgb(BLUE))
-                            .rounded_lg()
-                            .size(px(32.))
-                            .text_color(rgb(0xffffff))
-                            .child(Icon::new(IconName::Network)),
-                    )
-                    .child(label("Hosts Manager").text_size(px(17.))),
-            )
-            .child(
-                row()
-                    .px_2()
-                    .child(hint("配置列表"))
-                    .child(grow())
-                    .child(hint(m.config.profiles.len().to_string())),
-            )
-            .child(list)
-            .when(m.managed, |e| {
-                e.child(
-                    nav(cx, "add", "新建配置", Page::Create)
-                        .icon(IconName::Plus)
-                        .disabled(locked),
-                )
-                .child(div().h(px(1.)).bg(rgb(BORDER)))
-                .child(
-                    nav(cx, "global", "全局上游 DNS", Page::Global)
-                        .icon(IconName::Globe)
-                        .ghost()
-                        .disabled(locked),
-                )
-            })
-            .when(m.managed, |e| {
-                e.child(
-                    nav(cx, "undo", "撤销接管", Page::Undo)
-                        .icon(IconName::Undo)
-                        .ghost()
-                        .disabled(locked),
-                )
-            })
-            .when(!m.managed, |e| {
-                e.child(
-                    nav(cx, "original", "查看原始文件", Page::Original)
-                        .icon(IconName::FileText)
-                        .disabled(locked),
-                )
-            })
-            .child(div().h(px(1.)).bg(rgb(BORDER)))
-            .child(
-                nav(cx, "adapters", "网卡接管", Page::Adapters)
-                    .icon(IconName::Network)
-                    .ghost()
-                    .disabled(locked),
-            )
-            .child(
-                nav(cx, "logs", "查询日志", Page::Logs)
-                    .icon(IconName::FileText)
-                    .ghost()
-                    .disabled(!matches!(self.page, Page::Rules | Page::SystemLogs)),
-            )
-            .child(
-                nav(cx, "system-logs", "系统日志", Page::SystemLogs)
-                    .icon(IconName::SquareTerminal)
-                    .ghost()
-                    .disabled(!matches!(
-                        self.page,
-                        Page::Rules | Page::Logs | Page::Takeover | Page::Undo
-                    )),
-            )
-            .child(
-                nav(cx, "settings", "设置", Page::Settings)
-                    .icon(IconName::Settings)
-                    .ghost()
-                    .disabled(locked),
-            )
-    }
-
-    fn header(&self, m: &Manager, cx: &Context<Self>) -> Div {
-        let running = m.enabled && !self.offline;
-        let status = if m.network.starts_with("后台已退出") {
-            m.network.clone()
-        } else if self.offline {
-            "无法连接后台，运行状态未知".to_owned()
-        } else if !m.managed {
-            "未接管，使用系统 Hosts".to_owned()
-        } else if running {
-            format!(
-                "正在运行    /    {}",
-                m.config.profiles[m.config.active].name
-            )
-        } else if m.sandbox {
-            "沙箱服务已暂停".into()
-        } else {
-            "已暂停，网卡 DNS 已恢复".to_owned()
-        };
-        row()
-            .h(px(64.))
-            .flex_none()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .px_6()
-            .child(div().size(px(8.)).rounded_full().bg(rgb(if running {
-                GREEN
-            } else {
-                0x98a2b3
-            })))
-            .child(
-                grow()
-                    .truncate()
-                    .text_color(rgb(if running { GREEN } else { MUTED }))
-                    .child(status),
-            )
-            .when(m.sandbox, |e| {
-                e.child(badge("沙箱 · 不修改系统", 0x914000, 0xfef0c7))
-            })
-            .child(div().w(px(1.)).h(px(18.)).mx_2().bg(rgb(BORDER)))
-            .child("全局开关")
-            .child(
-                Switch::new("enabled")
-                    .checked(running)
-                    .color(rgb(GREEN))
-                    .accessibility_label("全局开关")
-                    .disabled(!m.managed || self.offline || self.page != Page::Rules)
-                    .on_change(cx.listener(|s, on: &bool, _, cx| {
-                        let on = *on;
-                        s.apply(
-                            if on {
-                                "正在启用本地 DNS"
-                            } else {
-                                "正在恢复网络 DNS"
-                            },
-                            s.selected,
-                            cx,
-                            move |m| m.set_enabled(on),
-                        );
-                    })),
-            )
-    }
-
     fn summary(&self, m: &Manager) -> String {
         format!(
             "{} 条有效映射    ·    {} 条重复    ·    {} 条异常    ·    {} 个多地址域名",
@@ -299,15 +94,25 @@ impl Desktop {
             "继承全局   ·   自动获取 DNS".into()
         };
         let title = row()
+            .flex_none()
             .child(grow().child(heading(p.name.clone())))
             .when(!m.managed, |e| {
-                e.child(nav(cx, "takeover", "接管并启用", Page::Takeover).primary())
+                e.child(
+                    nav(cx, "view-original", "查看原文", Page::Original).icon(IconName::FileText),
+                )
+            })
+            .when(!m.managed, |e| {
+                e.child(
+                    nav(cx, "takeover", "接管并启用", Page::Takeover)
+                        .icon(IconName::Play)
+                        .primary(),
+                )
             })
             .when(m.managed && !self.offline, |e| {
                 e.when(self.selected != 0 && !active, |e| {
                     e.child(nav(cx, "delete", "删除", Page::Delete).ghost())
                 })
-                .child(nav(cx, "edit", "编辑配置", Page::Edit).icon(IconName::Settings))
+                .child(nav(cx, "edit", "批量编辑与配置", Page::Edit).icon(IconName::Settings2))
                 .when(!active, |e| {
                     e.child(
                         Button::new("activate")
@@ -351,14 +156,19 @@ impl Desktop {
             .border_b_1()
             .border_color(rgb(BORDER))
             .child(grow().child("域名"))
-            .child(div().w(px(226.)).child("固定 IP / DNS 上游"))
-            .child(div().w(px(132.)).child("备注"))
+            .child(div().w(px(194.)).child("目标地址 / DNS"))
+            .child(div().w(px(112.)).child("备注"))
             .child(div().w(px(56.)).text_center().child(if m.managed {
                 "启用"
             } else {
                 "来源行"
-            }));
+            }))
+            .when(m.managed, |e| {
+                e.child(div().w(px(52.)).text_center().child("操作"))
+            });
         let table = col()
+            .bg(rgb(0xffffff))
+            .shadow_xs()
             .flex_1()
             .min_h_0()
             .border_1()
@@ -378,7 +188,7 @@ impl Desktop {
                         .child(if !query.is_empty() {
                             "没有包含该关键词的规则"
                         } else if m.managed {
-                            "点击「编辑配置」添加第一条规则"
+                            "点击「新增规则」添加第一条规则"
                         } else {
                             "没有可导入的自定义映射"
                         }),
@@ -402,19 +212,58 @@ impl Desktop {
         col()
             .flex_1()
             .min_h_0()
-            .p_6()
+            .px_6()
+            .py_5()
             .gap_4()
             .child(title)
             .when(!m.managed, |e| {
-                e.child(
-                    col()
-                        .gap_1()
-                        .p_3()
-                        .bg(rgb(0xf0f6ff))
-                        .rounded_lg()
-                        .child(label(self.summary(m)).text_color(rgb(0x1849a9)))
-                        .child(hint("只读预览。接管前可核对导入结果、网卡和重置后的文件。")),
-                )
+                let stats = [
+                    ("有效映射", p.rules.len(), BLUE, IconName::CircleCheck),
+                    ("重复记录", m.report.duplicates, MUTED, IconName::Copy),
+                    (
+                        "异常记录",
+                        m.report.errors.len(),
+                        if m.report.errors.is_empty() {
+                            MUTED
+                        } else {
+                            0xa7500f
+                        },
+                        IconName::TriangleAlert,
+                    ),
+                    (
+                        "多地址域名",
+                        m.report.conflicts.len(),
+                        MUTED,
+                        IconName::Network,
+                    ),
+                ];
+                let mut strip = row()
+                    .py_3()
+                    .flex_none()
+                    .rounded_lg()
+                    .bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .shadow_xs();
+                for (i, (text, number, tone, icon)) in stats.into_iter().enumerate() {
+                    if i > 0 {
+                        strip = strip.child(div().w(px(1.)).h(px(28.)).bg(rgb(BORDER)))
+                    }
+                    strip = strip.child(
+                        row()
+                            .justify_center()
+                            .flex_1()
+                            .gap_2()
+                            .child(Icon::new(icon).small().text_color(rgb(tone)))
+                            .child(hint(text))
+                            .child(
+                                label(number.to_string())
+                                    .text_size(px(18.))
+                                    .text_color(rgb(tone)),
+                            ),
+                    );
+                }
+                e.child(strip)
             })
             .when(m.managed, |e| {
                 e.child(
@@ -426,19 +275,34 @@ impl Desktop {
             })
             .child(
                 row()
+                    .flex_none()
                     .child(label(if query.is_empty() {
-                        format!("解析规则   {count}")
+                        if m.managed {
+                            format!("解析规则  {count}")
+                        } else {
+                            format!("导入预览  {count}")
+                        }
                     } else {
                         format!("文本筛选   {count} / {}", p.rules.len())
                     }))
+                    .when(!m.managed, |e| e.child(badge("只读", MUTED, 0xe6ecf5)))
                     .child(grow())
                     .child(
-                        div().w(px(248.)).child(
+                        div().w(px(246.)).child(
                             Input::new(&self.search)
                                 .prefix(Icon::new(IconName::Search).small())
                                 .cleanable(true),
                         ),
-                    ),
+                    )
+                    .when(m.managed && !self.offline, |e| {
+                        e.child(
+                            Button::new("add-rule")
+                                .label("新增规则")
+                                .icon(IconName::Plus)
+                                .when(active, |b| b.primary())
+                                .on_click(cx.listener(|s, _, w, cx| s.open_single(None, w, cx))),
+                        )
+                    }),
             )
             .when(
                 !query.is_empty()
@@ -501,15 +365,32 @@ impl Desktop {
                 })
                 .w_full()
                 .px_4()
-                .h(px(44.))
+                .h(px(46.))
                 .border_b_1()
                 .border_color(rgb(0xeff2f6))
                 .hover(|e| e.bg(rgb(SOFT)))
                 .when(!r.enabled, |e| e.text_color(rgb(MUTED)))
-                .child(grow().truncate().child(r.domain.clone()))
+                .child(
+                    row()
+                        .flex_1()
+                        .min_w_0()
+                        .child(if r.domain.starts_with("*.") {
+                            Icon::new(IconName::Asterisk)
+                                .small()
+                                .text_color(rgb(0x8251b5))
+                        } else {
+                            Icon::new(IconName::Globe).small().text_color(rgb(0x637fa6))
+                        })
+                        .child(
+                            grow()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(r.domain.clone()),
+                        ),
+                )
                 .child(
                     mono()
-                        .w(px(226.))
+                        .w(px(194.))
                         .truncate()
                         .text_size(px(13.))
                         .when(matches!(&r.target, crate::Target::Dns(_)), |e| {
@@ -517,8 +398,30 @@ impl Desktop {
                         })
                         .child(target),
                 )
-                .child(hint(r.comment.clone()).w(px(132.)).truncate())
-                .child(cell.w(px(56.))),
+                .child(
+                    hint(if r.comment.is_empty() {
+                        "—".to_owned()
+                    } else {
+                        r.comment.clone()
+                    })
+                    .w(px(112.))
+                    .truncate(),
+                )
+                .child(cell.w(px(56.)))
+                .when(m.managed, |e| {
+                    e.child(
+                        div().w(px(52.)).child(
+                            Button::new(("edit-rule", index))
+                                .ghost()
+                                .label("编辑")
+                                .text_color(rgb(BLUE))
+                                .disabled(self.offline)
+                                .on_click(cx.listener(move |s, _, w, cx| {
+                                    s.open_single(Some(index), w, cx)
+                                })),
+                        ),
+                    )
+                }),
         )
     }
 
@@ -620,7 +523,7 @@ impl Desktop {
                         .child(Textarea::new(&self.editor).min_h(px(172.)).h_full());
                 }
             }
-            Page::Rules | Page::Logs | Page::SystemLogs => unreachable!(),
+            Page::Rules | Page::Logs | Page::SystemLogs | Page::Single => unreachable!(),
         }
         let danger = matches!(self.page, Page::Delete | Page::Undo);
         let blocked = match self.page {
@@ -640,7 +543,13 @@ impl Desktop {
                         .text_color(rgb(RED)),
                 )
             })
-            .child(body)
+            .child(
+                body.bg(rgb(0xffffff))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded_lg()
+                    .p_4(),
+            )
             .child(
                 row()
                     .flex_none()
@@ -680,7 +589,7 @@ impl Desktop {
             .min_h_0()
             .w_full()
             .flex()
-            .bg(rgb(0xffffff))
+            .bg(rgb(0xf6f8fc))
             .text_color(rgb(INK))
             .text_size(px(14.))
             .line_height(px(21.));
@@ -725,6 +634,7 @@ impl Desktop {
                 })
                 .child(match self.page {
                     Page::Rules => self.rules(m, cx),
+                    Page::Single => self.single_view(m, cx),
                     Page::Logs | Page::SystemLogs => self.logs_page(m, cx),
                     _ => self.form_page(m, cx),
                 }),
@@ -747,7 +657,10 @@ impl Render for Desktop {
             frame.border_1().border_color(rgb(BORDER)).child(
                 gpui_kit::component::TitleBar::new()
                     .on_close_window(move |_, window, cx| {
-                        if view.upgrade().is_some_and(|v| v.read(cx).manager.is_some()) {
+                        if view
+                            .upgrade()
+                            .is_some_and(|v| v.update(cx, |s, cx| s.can_close(window, cx)))
+                        {
                             window.remove_window()
                         }
                     })

@@ -3,6 +3,8 @@
 mod adapters;
 mod fields;
 mod live;
+mod navigation;
+mod single;
 mod views;
 use crate::SystemLog;
 
@@ -26,9 +28,11 @@ pub fn run(manager: Manager, background: bool, show_logs: bool) {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Light, None, cx);
             Theme::update(cx, |theme| {
-                theme.primary = rgb(0x1d4ed8).into();
-                theme.primary_hover = rgb(0x1e40af).into();
-                theme.primary_active = rgb(0x1e3a8a).into();
+                theme.primary = rgb(0x315ad8).into();
+                theme.ring = rgb(0x587ae1).into();
+                theme.radius = px(7.);
+                theme.primary_hover = rgb(0x264abe).into();
+                theme.primary_active = rgb(0x213b9d).into();
                 theme.primary_foreground = rgb(0xffffff).into();
                 theme.button_primary = theme.primary;
                 theme.button_primary_hover = theme.primary_hover;
@@ -91,56 +95,70 @@ pub fn run(manager: Manager, background: bool, show_logs: bool) {
                             t.update(managed, enabled)
                         }
                         last = state;
-                        match tray.as_ref().and_then(Tray::poll) {
-                            Some(Event::Show) => show = true,
-                            Some(Event::Toggle) if managed => {
-                                if let Some((_, view)) = &visible {
-                                    view.update(cx, |s, cx| {
-                                        s.apply("正在切换解析", s.selected, cx, move |m| {
-                                            m.set_enabled(!enabled)
-                                        })
-                                    });
-                                } else if let Some(mut m) = hidden.take() {
+                        let event = tray.as_ref().and_then(Tray::poll);
+                        if matches!(event, Some(Event::Quit | Event::Toggle))
+                            && visible
+                                .as_ref()
+                                .is_some_and(|(_, view)| cx.update(|cx| view.read(cx).dirty(cx)))
+                        {
+                            error =
+                                Some("有未保存的修改。请先保存或取消编辑，再执行托盘操作。".into());
+                        } else {
+                            match event {
+                                Some(Event::Show) => show = true,
+                                Some(Event::Toggle) if managed => {
+                                    if let Some((_, view)) = &visible {
+                                        view.update(cx, |s, cx| {
+                                            s.apply(
+                                                "正在切换解析",
+                                                s.selected,
+                                                cx,
+                                                move |m| m.set_enabled(!enabled),
+                                            )
+                                        });
+                                    } else if let Some(mut m) = hidden.take() {
+                                        let (m, result) = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let result = m
+                                                    .refresh()
+                                                    .and_then(|_| m.set_enabled(!m.enabled));
+                                                (m, result)
+                                            })
+                                            .await;
+                                        hidden = Some(m);
+                                        if let Err(e) = result {
+                                            error = Some(format!("切换失败，{e:#}"))
+                                        }
+                                    }
+                                }
+                                Some(Event::Quit) => {
+                                    let m = match &visible {
+                                        Some((_, view)) => {
+                                            view.update(cx, |s, _| s.manager.take().unwrap())
+                                        }
+                                        None => hidden.take().unwrap(),
+                                    };
                                     let (m, result) = cx
                                         .background_executor()
                                         .spawn(async move {
-                                            let result =
-                                                m.refresh().and_then(|_| m.set_enabled(!m.enabled));
+                                            let result = m.shutdown();
                                             (m, result)
                                         })
                                         .await;
-                                    hidden = Some(m);
-                                    if let Err(e) = result {
-                                        error = Some(format!("切换失败，{e:#}"))
+                                    match result {
+                                        Ok(()) => break,
+                                        Err(e) if e.to_string() == "后台服务未运行" => break,
+                                        Err(e) => error = Some(format!("退出失败，{e:#}")),
+                                    }
+                                    if let Some((_, v)) = &visible {
+                                        v.update(cx, |s, _| s.manager = Some(m))
+                                    } else {
+                                        hidden = Some(m)
                                     }
                                 }
+                                _ => {}
                             }
-                            Some(Event::Quit) => {
-                                let m = match &visible {
-                                    Some((_, view)) => {
-                                        view.update(cx, |s, _| s.manager.take().unwrap())
-                                    }
-                                    None => hidden.take().unwrap(),
-                                };
-                                let (m, result) = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        let result = m.shutdown();
-                                        (m, result)
-                                    })
-                                    .await;
-                                match result {
-                                    Ok(()) => break,
-                                    Err(e) if e.to_string() == "后台服务未运行" => break,
-                                    Err(e) => error = Some(format!("退出失败，{e:#}")),
-                                }
-                                if let Some((_, v)) = &visible {
-                                    v.update(cx, |s, _| s.manager = Some(m))
-                                } else {
-                                    hidden = Some(m)
-                                }
-                            }
-                            _ => {}
                         }
                     }
                     if show || error.is_some() {
@@ -211,9 +229,9 @@ pub(crate) fn open_window(
             view.update(cx, |s, cx| s.open(Page::SystemLogs, window, cx));
         }
         let weak = view.downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
+        window.on_window_should_close(cx, move |w, cx| {
             weak.upgrade()
-                .is_none_or(|view| view.read(cx).manager.is_some())
+                .is_none_or(|view| view.update(cx, |s, cx| s.can_close(w, cx)))
         });
         cx.activate(true);
         view
@@ -226,6 +244,7 @@ enum Page {
     Original,
     Takeover,
     Edit,
+    Single,
     Create,
     Global,
     Adapters,
@@ -244,6 +263,7 @@ pub(crate) struct Desktop {
     system_filter: Entity<InputState>,
     system_scroll: UniformListScrollHandle,
     confirm_clear: bool,
+    discard_open: bool,
     pending_status: Option<live::Status>,
     page: Page,
     selected: usize,
@@ -251,6 +271,7 @@ pub(crate) struct Desktop {
     name: Entity<InputState>,
     dns: Entity<InputState>,
     editor: Entity<TextareaState>,
+    single: Option<single::Form>,
     search: Entity<InputState>,
     error: Option<String>,
     pending: &'static str,
@@ -302,10 +323,12 @@ impl Desktop {
             system_filter,
             system_scroll: Default::default(),
             confirm_clear: false,
+            discard_open: false,
             pending_status: None,
             manager: Some(manager),
             name: cx.new(|cx| InputState::new(w, cx).placeholder("例如   本地开发")),
             dns: cx.new(|cx| InputState::new(w, cx).placeholder("留空使用默认上游")),
+            single: None,
             editor: cx.new(|cx| TextareaState::new(w, cx)),
             search,
             error: None,
@@ -505,6 +528,7 @@ impl Desktop {
                 let index = config.active;
                 self.save(config, index, cx)
             }
+            Page::Single => self.confirm_single(cx),
             Page::Create | Page::Edit | Page::Global => match self.form(m, cx) {
                 Ok((config, index)) => self.save(config, index, cx),
                 Err(err) => {
