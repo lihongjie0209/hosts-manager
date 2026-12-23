@@ -24,6 +24,10 @@ pub fn run(manager: Manager) {
                 theme.primary_hover = rgb(0x1e40af).into();
                 theme.primary_active = rgb(0x1e3a8a).into();
                 theme.primary_foreground = rgb(0xffffff).into();
+                theme.button_primary = theme.primary;
+                theme.button_primary_hover = theme.primary_hover;
+                theme.button_primary_active = theme.primary_active;
+                theme.button_primary_foreground = theme.primary_foreground;
             });
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
@@ -42,7 +46,7 @@ pub fn run(manager: Manager) {
                 app_id: Some("hosts-manager".to_owned()),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let opening = gpui_kit::open_window(options, cx, move |window, cx| {
                 let view = cx.new(|cx| Desktop::new(manager, window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
@@ -51,8 +55,14 @@ pub fn run(manager: Manager) {
                 });
                 cx.activate(true);
                 view
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = opening.await {
+                    eprintln!("无法打开 Hosts Manager 窗口，{error:#}");
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
 }
 
