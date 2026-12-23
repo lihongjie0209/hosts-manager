@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::component::{WindowExt as _, tooltip::Tooltip};
+use gpui_kit::component::tooltip::Tooltip;
 
 impl live::Status {
     pub(super) fn footer(&self) -> impl IntoElement {
@@ -94,6 +94,9 @@ impl Desktop {
                     .checked(self.settings.logging)
                     .on_change(cx.listener(|s, val: &bool, _, cx| {
                         s.settings.logging = *val;
+                        if !*val {
+                            s.inspected = None;
+                        }
                         cx.notify()
                     })),
             ))
@@ -136,53 +139,45 @@ impl Desktop {
         } else {
             "最近 500 条内存记录，每 2 秒刷新。"
         };
-        let mut page = col()
-            .p_6()
-            .flex_1()
-            .min_h_0()
-            .gap_4()
-            .child(
-                row()
-                    .child(heading(if system {
-                        "系统日志"
-                    } else {
-                        "查询日志"
-                    }))
-                    .child(
-                        if system {
-                            nav(cx, "to-query", "切换至查询日志", Page::Logs)
-                        } else {
-                            nav(cx, "to-system", "切换至系统日志", Page::SystemLogs)
-                        }
-                        .ghost(),
-                    )
-                    .child(grow())
-                    .child(
-                        Button::new("refresh-logs")
-                            .icon(IconName::RefreshCw)
-                            .label("刷新")
-                            .disabled(blocked)
-                            .on_click(cx.listener(|s, _, _, cx| s.load_logs(cx))),
-                    )
-                    .child(
-                        Button::new("clear-logs")
-                            .label("清空")
-                            .disabled(total == 0 || blocked || self.confirm_clear)
-                            .on_click(cx.listener(|s, _, _, cx| {
-                                s.confirm_clear = true;
-                                cx.notify()
-                            })),
-                    ),
-            )
-            .child(
-                row().child(grow().child(hint(note))).child(
+        let inspected = self
+            .inspected
+            .as_ref()
+            .filter(|_| !system && m.settings.logging);
+        let compact = inspected.is_some();
+        let mut page = col().p_4().flex_1().min_w_0().min_h_0().gap_3().child(
+            row()
+                .flex_none()
+                .child(heading(if system {
+                    "系统日志"
+                } else {
+                    "查询日志"
+                }))
+                .child(hint(format!("{count} / {total} 条")))
+                .child(grow())
+                .child(
                     div().w(px(306.)).child(
                         Input::new(filter)
                             .prefix(Icon::new(IconName::Search).small())
                             .cleanable(true),
                     ),
+                )
+                .child(
+                    Button::new("refresh-logs")
+                        .icon(IconName::RefreshCw)
+                        .label("刷新")
+                        .disabled(blocked)
+                        .on_click(cx.listener(|s, _, _, cx| s.load_logs(cx))),
+                )
+                .child(
+                    Button::new("clear-logs")
+                        .label("清空")
+                        .disabled(total == 0 || blocked || self.confirm_clear)
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.confirm_clear = true;
+                            cx.notify()
+                        })),
                 ),
-            );
+        );
         if self.confirm_clear {
             page = page.child(
                 row()
@@ -221,6 +216,7 @@ impl Desktop {
                                         Manager::clear_system_logs,
                                     )
                                 } else {
+                                    s.inspected = None;
                                     s.apply_then(
                                         "正在清空查询日志",
                                         s.selected,
@@ -236,7 +232,7 @@ impl Desktop {
 
         let mut table = col()
             .bg(rgb(0xffffff))
-            .shadow_xs()
+            .min_w_0()
             .flex_1()
             .min_h_0()
             .rounded_lg()
@@ -246,6 +242,11 @@ impl Desktop {
             .child(
                 (if system {
                     system_columns(["本地时间", "级别", "来源", "消息"])
+                } else if compact {
+                    columns(
+                        ["时间", "域名 / 配置", "解析来源", "结果", "总计 / 上游"],
+                        COMPACT_WIDTHS,
+                    )
                 } else {
                     columns(
                         [
@@ -259,8 +260,8 @@ impl Desktop {
                         QUERY_WIDTHS,
                     )
                 })
-                .bg(rgb(SOFT))
-                .h(px(38.))
+                .bg(rgb(0xf6f8f7))
+                .h(px(34.))
                 .text_color(rgb(MUTED)),
             );
         if count == 0 {
@@ -297,7 +298,7 @@ impl Desktop {
                         "query-log-rows"
                     },
                     count,
-                    cx.processor(move |s, range: std::ops::Range<usize>, _, _| {
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
                         range
                             .filter_map(|i| {
                                 let index = *filtered.get(i)?;
@@ -305,7 +306,14 @@ impl Desktop {
                                 if system {
                                     Some(system_row(index, manager.system_logs.get(index)?))
                                 } else {
-                                    Some(log_row(index, manager.logs.get(index)?))
+                                    let log = manager.logs.get(index)?;
+                                    Some(log_row(
+                                        index,
+                                        log,
+                                        compact,
+                                        s.inspected.as_ref() == Some(log),
+                                        cx,
+                                    ))
                                 }
                             })
                             .collect()
@@ -318,11 +326,27 @@ impl Desktop {
         }
         let help = if system {
             "悬停查看完整记录"
+        } else if compact {
+            "详情已冻结，点击其他记录可切换"
         } else {
-            "点击查看每次请求的地址、耗时和响应详情"
+            "点击记录查看上游请求和响应详情"
         };
-        page.child(table)
-            .child(hint(format!("显示 {count} / {total} 条   ·   {help}")))
+        page.child(
+            row()
+                .items_stretch()
+                .min_h_0()
+                .flex_1()
+                .gap_3()
+                .child(table)
+                .when_some(inspected, |r, log| r.child(query_detail(log, cx))),
+        )
+        .child(
+            row()
+                .flex_none()
+                .child(hint(note))
+                .child(grow())
+                .child(hint(help)),
+        )
     }
 }
 
@@ -346,6 +370,7 @@ fn matches_log(log: &QueryLog, query: &str) -> bool {
         })
 }
 
+const COMPACT_WIDTHS: [f32; 5] = [66., 0., 104., 98., 78.];
 const QUERY_WIDTHS: [f32; 6] = [68., 0., 142., 0., 78., 78.];
 
 fn system_columns(cells: [&str; 4]) -> Div {
@@ -465,8 +490,14 @@ fn outcome_color(status: &str) -> u32 {
     }
 }
 
-fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
-    let (time, date) = local_time(log.timestamp_ms, "%H:%M:%S");
+fn log_row(
+    i: usize,
+    log: &QueryLog,
+    compact: bool,
+    selected: bool,
+    cx: &Context<Desktop>,
+) -> Stateful<Div> {
+    let (time, _) = local_time(log.timestamp_ms, "%H:%M:%S");
     let (source, address) = origin(log);
     let (status, detail) = log.result.split_once(" · ").unwrap_or((&log.result, ""));
     let attempts = match log.attempts.len() {
@@ -474,14 +505,14 @@ fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
         n => format!("{n} 次请求"),
     };
     let transport = format!("{}  {}", log.qtype, log.transport);
-    let cells = [
+    let mut cells = [
         (time.as_str(), transport.as_str(), MUTED),
         (&log.domain, &log.profile, INK),
         (
             source,
             address,
             if source == "域名 DNS 规则" {
-                BLUE
+                0x007c68
             } else {
                 INK
             },
@@ -490,14 +521,21 @@ fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
         (&upstream_time(log), attempts.as_str(), INK),
         (&total_time(log), "", INK),
     ];
+    let widths = if compact {
+        cells[4] = (cells[5].0, cells[4].0, INK);
+        COMPACT_WIDTHS.as_slice()
+    } else {
+        QUERY_WIDTHS.as_slice()
+    };
     let mut item = row()
         .w_full()
-        .h(px(58.))
+        .gap_2()
+        .h(px(50.))
         .px_3()
         .border_b_1()
         .border_color(rgb(BORDER))
         .text_size(px(13.));
-    for ((first, second, color), width) in cells.into_iter().zip(QUERY_WIDTHS) {
+    for ((first, second, color), width) in cells.into_iter().zip(widths.iter().copied()) {
         let column = if width == 0. {
             col().flex_1().min_w_0()
         } else {
@@ -521,22 +559,16 @@ fn log_row(i: usize, log: &QueryLog) -> Stateful<Div> {
     let record = log.clone();
     item.id(("query-log", i))
         .cursor_pointer()
-        .hover(|e| e.bg(rgb(SOFT)))
-        .on_click(move |_, window, cx| {
-            let log = record.clone();
-            let date = date.clone();
-            window.open_dialog(cx, move |dialog, _, _| {
-                dialog
-                    .title("DNS 查询详情")
-                    .w(px(650.))
-                    .centered()
-                    .close_button(true)
-                    .child(query_detail(&log, &date))
-            });
-        })
+        .when(selected, |e| e.bg(rgb(0xdef3ed)))
+        .when(!selected, |e| e.hover(|e| e.bg(rgb(0xf6f8f7))))
+        .on_click(cx.listener(move |s, _, _, cx| {
+            s.inspected = Some(record.clone());
+            cx.notify();
+        }))
 }
 
-fn query_detail(log: &QueryLog, date: &str) -> impl IntoElement + use<> {
+fn query_detail(log: &QueryLog, cx: &Context<Desktop>) -> Div {
+    let (_, date) = local_time(log.timestamp_ms, "%H:%M:%S");
     let (source, address) = origin(log);
     let transport = if log.transport.is_empty() {
         "未记录"
@@ -544,11 +576,11 @@ fn query_detail(log: &QueryLog, date: &str) -> impl IntoElement + use<> {
         &log.transport
     };
     let mut body = col()
-        .gap_3()
-        .id("attempts")
-        .max_h(px(360.))
-        .overflow_y_scroll()
-        .text_size(px(14.))
+        .gap_2()
+        .p_3()
+        .flex_none()
+        .text_size(px(13.))
+        .line_height(px(19.))
         .child(label(format!("{}   {}", log.qtype, log.domain)))
         .child(hint(format!(
             "{date}   ·   {}   ·   客户端 {transport}",
@@ -572,13 +604,14 @@ fn query_detail(log: &QueryLog, date: &str) -> impl IntoElement + use<> {
                 .child(log.result.clone()),
         );
     if log.attempts.is_empty() {
-        return body.child(hint(if log.source == "本地规则" {
+        body = body.child(hint(if log.source == "本地规则" {
             "由本地规则直接响应，未请求上游。"
         } else {
             "无上游尝试记录。"
         }));
+    } else {
+        body = body.child(label(format!("上游请求   {}", log.attempts.len())));
     }
-    body = body.child(label(format!("上游请求   {}", log.attempts.len())));
     for (i, attempt) in log.attempts.iter().enumerate() {
         body = body.child(
             col()
@@ -591,9 +624,10 @@ fn query_detail(log: &QueryLog, date: &str) -> impl IntoElement + use<> {
                     row()
                         .child(hint(format!("#{}", i + 1)))
                         .child(label(attempt.transport.clone()))
-                        .child(grow().child(attempt.address.to_string()))
+                        .child(grow())
                         .child(duration(attempt.elapsed_us)),
                 )
+                .child(attempt.address.to_string())
                 .child(
                     div()
                         .text_color(rgb(outcome_color(&attempt.outcome)))
@@ -601,7 +635,65 @@ fn query_detail(log: &QueryLog, date: &str) -> impl IntoElement + use<> {
                 ),
         );
     }
-    body
+    let action = if log.source == "本地规则" || log.source.starts_with("分流 · ") {
+        "定位规则"
+    } else {
+        "创建规则"
+    };
+    let record = log.clone();
+    col()
+        .w(px(308.))
+        .min_h_0()
+        .flex_none()
+        .bg(rgb(0xffffff))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .rounded_lg()
+        .overflow_hidden()
+        .child(
+            row()
+                .flex_none()
+                .h(px(34.))
+                .px_3()
+                .bg(rgb(0xf6f8f7))
+                .border_b_1()
+                .border_color(rgb(BORDER))
+                .child(label("查询详情").text_size(px(14.)))
+                .child(grow())
+                .child(
+                    Button::new("close-inspector")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .tooltip("关闭详情")
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.inspected = None;
+                            cx.notify()
+                        })),
+                ),
+        )
+        .child(
+            col()
+                .flex_1()
+                .min_h_0()
+                .id(("attempts", log.timestamp_ms as usize))
+                .overflow_y_scroll()
+                .child(body),
+        )
+        .child(
+            row()
+                .flex_none()
+                .p_2()
+                .border_t_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    Button::new("rule-from-query")
+                        .primary()
+                        .w_full()
+                        .label(action)
+                        .on_click(cx.listener(move |s, _, w, cx| s.from_query(&record, w, cx))),
+                ),
+        )
 }
 
 #[cfg(test)]
