@@ -370,7 +370,7 @@ fn matches_log(log: &QueryLog, query: &str) -> bool {
         })
 }
 
-const COMPACT_WIDTHS: [f32; 5] = [66., 0., 104., 98., 78.];
+const COMPACT_WIDTHS: [f32; 5] = [66., 0., 136., 94., 74.];
 const QUERY_WIDTHS: [f32; 6] = [68., 0., 142., 0., 78., 78.];
 
 fn system_columns(cells: [&str; 4]) -> Div {
