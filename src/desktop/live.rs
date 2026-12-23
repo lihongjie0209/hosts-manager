@@ -5,7 +5,7 @@ impl Desktop {
     /// Serialize explicit operations through apply_then. Background updates
     /// read a snapshot and are discarded if a newer operation took ownership.
     fn poll_snapshot(&self) -> Option<(u64, Manager, bool)> {
-        let manager = self.manager.as_ref().filter(|m| m.managed)?;
+        let manager = self.manager.as_ref()?;
         Some((self.generation, manager.clone(), self.page == Page::Logs))
     }
 

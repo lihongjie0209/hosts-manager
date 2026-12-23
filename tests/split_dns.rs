@@ -1,4 +1,5 @@
 //! Exercise split DNS through the executable, without an OS resolver or a real NIC.
+mod common;
 use hickory_proto::{
     op::{Message, MessageType, Query, ResponseCode},
     rr::{Name, RData, Record, RecordType, rdata::A},
@@ -17,7 +18,7 @@ struct Sandbox(tempfile::TempDir);
 
 impl Sandbox {
     fn cli(&self, args: &[&str]) -> std::process::Output {
-        Command::new(env!("CARGO_BIN_EXE_hosts-manager"))
+        Command::new(common::binary())
             .arg("--sandbox")
             .arg(self.0.path())
             .args(args)

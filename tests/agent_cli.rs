@@ -1,9 +1,10 @@
 //! Agent workflows always use the packaged executable against an isolated sandbox.
+mod common;
 use serde_json::{Value, json};
 use std::{path::Path, process::Command};
 
 fn invoke(dir: &Path, args: &[&str], ok: bool) -> Value {
-    let out = Command::new(env!("CARGO_BIN_EXE_hosts-manager"))
+    let out = Command::new(common::binary())
         .args(["--json", "--sandbox"])
         .arg(dir)
         .args(args)

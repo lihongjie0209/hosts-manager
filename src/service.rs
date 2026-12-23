@@ -347,14 +347,8 @@ impl Service {
         } else {
             vec!["127.0.0.1:53".parse()?, "[::1]:53".parse()?]
         };
-        let (mut profile, pool) = state.routing();
-        let probe = format!("hm-{:016x}.test", rand::random::<u64>());
-        profile.rules.push(crate::Rule {
-            enabled: true,
-            domain: probe.clone(),
-            target: crate::Target::Ip("192.0.2.41".parse()?),
-            comment: String::new(),
-        });
+        let (profile, pool) = state.routing();
+        let (profile, probe) = with_probe(profile);
         self.logs.set_enabled(state.logging);
         let server = Server::start_with_logs(&addresses, profile, pool.clone(), self.logs.clone())
             .context("DNS 监听失败，请检查端口是否占用")?;
@@ -535,6 +529,19 @@ impl Service {
     }
 }
 
+#[cfg(windows)]
+pub(crate) mod adaptive;
+
+fn with_probe(mut profile: Profile) -> (Profile, String) {
+    let probe = format!("hm-{:016x}.test", rand::random::<u64>());
+    profile.rules.push(crate::Rule {
+        enabled: true,
+        domain: probe.clone(),
+        target: crate::Target::Ip(std::net::Ipv4Addr::new(192, 0, 2, 41).into()),
+        comment: String::new(),
+    });
+    (profile, probe)
+}
 fn verify_system(probe: &str, network: &Network) -> Result<()> {
     let mut last = String::new();
     for i in 0..3 {

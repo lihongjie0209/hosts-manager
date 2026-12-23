@@ -57,5 +57,5 @@ hosts-manager --sandbox demo shutdown
 - 加 --json 后，成功时 stdout 只有一个 {"ok":true,"result":...} 对象，失败时输出 {"ok":false,"error":"..."} 并返回非零退出码。默认输出保留原有裸 JSON，export 直接输出可导入的配置。导出到文件时请保留 UTF-8。
 - 先读 status。使用 rule list 或 profile list 返回的 revision 字符串执行 `hosts-manager --sandbox demo --json --if-revision REV rule disable dev 2`。版本过期时重新读取并核对，避免按过期编号编辑规则。revision 表示已接管的配置版本，不涵盖登录项、托盘设置和日志。写入后重新检查状态。请求超时时先核实结果，不要直接重放。
 - 先核对 hosts original 与 adapters list 的 targets。网卡策略为全局配置，修改前先 disable。接管后才能保存 Profile 和规则。disable 恢复网卡 DNS 并保留 Hosts 基线，undo --confirm 恢复原文。删除 Profile 前先切换到其他配置，系统 Profile 不可删除。
-- 域名精确优先，随后选最长通配后缀。指定域名上游失败时不会改走默认池。未命中时按 Profile、全局、自动网卡上游依次继承。两级留空才使用自动上游。status 的 defaults.source 为 profile、global 或 automatic。自动模式下 defaults.upstreams 留空，network 说明当前网卡与自动上游，包含已识别的 Mihomo 兼容状态。日志可能包含敏感域名和网卡信息。
+- 域名精确优先，随后选最长通配后缀。指定域名上游失败时不会改走默认池。未命中时按 Profile、全局、自动网卡上游依次继承。两级留空才使用自动上游。status 的 defaults.source 为 profile、global 或 automatic。defaults.upstreams 是生效上游列表。proxy 表示已识别的 Mihomo 自动端点，issue 为最近的切换故障。Windows 智能模式识别 Fake-IP 后会单独使用代理作为自动上游，隧道离开后回到物理网络。日志可能包含敏感域名和网卡信息。
 - settings set tray 控制桌面托盘。登录自启需要带桌面的构建并使用真实环境；沙箱不会写入系统启动项。查询日志默认关闭，关闭后清空内存记录。system-logs 可在后台退出后读取。recover 仅在后台停止后使用，真实环境需管理员权限。

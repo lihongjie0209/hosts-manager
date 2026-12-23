@@ -30,6 +30,9 @@ pub struct Manager {
     pub baseline: String,
     pub original: String,
     pub network: String,
+    pub proxy: Option<SocketAddr>,
+    pub defaults: Vec<SocketAddr>,
+    pub issue: Option<String>,
     pub policy: Policy,
     pub adapters: Vec<Adapter>,
     pub targets: Vec<String>,
@@ -68,6 +71,9 @@ impl Manager {
             adapters: v.network.adapters,
             targets: v.network.targets,
             network: v.network.summary,
+            proxy: v.network.proxy,
+            defaults: v.network.defaults,
+            issue: v.network.issue,
             listeners: v.listeners,
         }
     }
@@ -212,6 +218,9 @@ impl Manager {
     }
     fn set_network(&mut self, n: Network) {
         self.network = n.summary;
+        self.proxy = n.proxy;
+        self.defaults = n.defaults;
+        self.issue = n.issue;
         self.targets = n.targets;
         self.policy = n.policy;
         self.adapters = n.adapters;
@@ -274,12 +283,20 @@ impl Manager {
         Ok(manager)
     }
     pub fn refresh(&mut self) -> Result<bool> {
-        if !self.managed {
-            return Ok(false);
-        }
+        let previous_settings = self.settings.clone();
+        self.restore_settings()?;
+        let settings_changed = self.settings != previous_settings;
         let bytes = match self.read_service(Action::Pulse) {
             Ok(b) => b,
             Err(e) if e.to_string() == "后台服务未运行" => {
+                if !self.managed {
+                    let policy = Self::preferred(&self.dir, self.sandbox)?;
+                    if policy != self.policy {
+                        self.set_network(platform::inspect(self.sandbox, policy).0);
+                        return Ok(true);
+                    }
+                    return Ok(settings_changed);
+                }
                 let changed = self.enabled || !self.network.starts_with("后台已退出");
                 if changed {
                     self.event("警告", "服务", "后台已退出，请检查 DNS 恢复状态");
@@ -298,12 +315,23 @@ impl Manager {
             && enabled == self.enabled
             && external == self.network.ends_with("hosts 已被外部修改")
         {
-            return Ok(false);
+            return Ok(settings_changed);
         }
         if external && !self.network.ends_with("hosts 已被外部修改") {
             self.event("警告", "Hosts", "检测到 hosts 文件被外部修改");
         }
-        self.replace_view(serde_json::from_slice(&self.read_service(Action::Status)?)?);
+        let view: View = serde_json::from_slice(&self.read_service(Action::Status)?)?;
+        if self.issue != view.network.issue {
+            if let Some(message) = &view.network.issue {
+                self.event("警告", "网络切换", message)
+            } else {
+                self.event("信息", "网络切换", "网卡状态已恢复")
+            }
+        }
+        if self.enabled && view.enabled && self.network != view.network.summary {
+            self.event("信息", "网络切换", &view.network.summary);
+        }
+        self.replace_view(view);
         Ok(true)
     }
     fn perform(&mut self, action: Action) -> Result<()> {
@@ -366,6 +394,7 @@ impl Manager {
                 policy: self.policy.clone(),
                 targets: self.targets.clone(),
                 adapters: vec![],
+                ..Network::default()
             },
         })
     }
@@ -402,7 +431,7 @@ impl Manager {
 
 fn daemon(port: u16, root: Option<&Path>) -> Result<()> {
     let paths = Paths::new(root)?;
-    let mut service = Service::open(paths)?;
+    let service = std::sync::Mutex::new(Service::open(paths)?);
     // A pipe survives normal desktop closure. Its EOF also signals an
     // ungraceful service death, when destructors cannot restore the network.
     let mut command = Command::new(env::current_exe()?);
@@ -419,19 +448,37 @@ fn daemon(port: u16, root: Option<&Path>) -> Result<()> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
-    let result = ipc::serve(port, |payload| {
-        let client: service::ClientRequest = serde_json::from_slice(payload)?;
-        let req = client.request;
-        if matches!(req.action, Action::Shutdown) {
-            service.recover()?;
-            return Ok(ipc::SHUTDOWN.to_vec());
+    let result = std::thread::scope(|scope| {
+        #[cfg(windows)]
+        let (stop, wait) = std::sync::mpsc::channel();
+        #[cfg(windows)]
+        if root.is_none() {
+            let shared = &service;
+            scope.spawn(move || service::adaptive::monitor(shared, wait));
         }
-        if client.diagnostics {
-            service.operation(req)
-        } else {
-            service.handle(req)
-        }
+        #[cfg(not(windows))]
+        let _ = scope;
+        let result = ipc::serve(port, |payload| {
+            let mut service = service
+                .lock()
+                .map_err(|_| anyhow::anyhow!("后台运行异常"))?;
+            let client: service::ClientRequest = serde_json::from_slice(payload)?;
+            let req = client.request;
+            if matches!(req.action, Action::Shutdown) {
+                service.recover()?;
+                return Ok(ipc::SHUTDOWN.to_vec());
+            }
+            if client.diagnostics {
+                service.operation(req)
+            } else {
+                service.handle(req)
+            }
+        });
+        #[cfg(windows)]
+        drop(stop);
+        result
     });
+    let mut service = service.into_inner().unwrap_or_else(|e| e.into_inner());
     let restored = service.recover();
     drop(service);
     if restored.is_ok() {

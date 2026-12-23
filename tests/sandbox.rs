@@ -1,4 +1,5 @@
 //! Exercise the packaged executable, including IPC. Never use a native adapter.
+mod common;
 use hickory_proto::{
     op::{Message, Query},
     rr::{Name, RecordType},
@@ -13,7 +14,7 @@ use std::{
 };
 
 fn cli(dir: &Path, args: &[&str], ok: bool) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_hosts-manager"))
+    let out = Command::new(common::binary())
         .arg("--sandbox")
         .arg(dir)
         .args(args)

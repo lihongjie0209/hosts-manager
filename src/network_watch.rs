@@ -190,6 +190,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_windows_network_metadata() {
+        fingerprint().unwrap();
+    }
+
+    #[test]
     fn ignores_order_and_privacy_address_rotation() {
         let mut a = Adapter::default();
         let mut b = Adapter::default();

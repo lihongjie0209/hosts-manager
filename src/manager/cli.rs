@@ -181,8 +181,10 @@ fn dispatch(opts: &mut Options, args: impl Iterator<Item = OsString>) -> Result<
         }
         ["lookup", name, domain] => return lookup(&m, name, domain),
         ["upstream", "get"] => {
-            return Ok(json!({"global":m.config.upstreams,"network":m.network,
-            "profiles":m.config.profiles.iter().map(|p|json!({"name":p.name,"upstreams":p.upstreams})).collect::<Vec<_>>() }));
+            return Ok(
+                json!({"global":m.config.upstreams,"network":m.network,"automatic":m.defaults,"mihomo":m.proxy,
+            "profiles":m.config.profiles.iter().map(|p|json!({"name":p.name,"upstreams":p.upstreams})).collect::<Vec<_>>() }),
+            );
         }
         ["profile" | "rule" | "upstream", ..] => {
             let mut config = m.config.clone();
@@ -195,7 +197,7 @@ fn dispatch(opts: &mut Options, args: impl Iterator<Item = OsString>) -> Result<
     let active = &m.config.profiles[m.config.active];
     let (source, pool) = defaults(&m, active);
     Ok(json!({
-        "defaults":{"source":source,"upstreams":pool,"network":m.network},
+        "proxy":m.proxy,"issue":m.issue,"defaults":{"source":source,"upstreams":pool,"network":m.network},
         "revision":m.revision.to_string(),"settings":m.settings,"stats":m.stats,
         "managed":m.managed,"enabled":m.enabled,"sandbox":m.sandbox,"network":m.network,
         "policy":m.policy, "adapters":m.adapters, "targets":m.targets,
@@ -243,7 +245,7 @@ fn defaults<'a>(m: &'a Manager, p: &'a Profile) -> (&'static str, &'a [SocketAdd
     } else if !m.config.upstreams.is_empty() {
         ("global", m.config.upstreams.as_slice())
     } else {
-        ("automatic", &[])
+        ("automatic", &m.defaults)
     }
 }
 
