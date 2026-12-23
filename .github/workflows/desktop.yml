@@ -1,0 +1,86 @@
+name: Desktop builds
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+
+jobs:
+  desktop:
+    name: Test and package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x86_64
+          - runner: windows-2025
+            platform: windows-x86_64
+          - runner: macos-15
+            platform: macos-arm64
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install GPUI dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libssl-dev \
+            libfontconfig1-dev libfreetype6-dev libwayland-dev libvulkan-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+
+      - name: Check Metal compiler
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun -sdk macosx metal --version; then
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal --version
+          fi
+
+      - name: Load Rust toolchain from rust-toolchain.toml
+        run: rustc --version --verbose
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build desktop executable
+        run: cargo build --release --locked
+
+      # Preserve executable permissions inside the artifact ZIP on Unix.
+      - name: Package Unix executable
+        if: runner.os != 'Windows'
+        run: |
+          mkdir dist
+          test -x target/release/hosts-manager
+          tar -czf dist/hosts-manager-${{ matrix.platform }}.tar.gz -C target/release hosts-manager
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist
+          Copy-Item -LiteralPath target/release/hosts-manager.exe -Destination dist/
+
+      - name: Upload desktop executable
+        uses: actions/upload-artifact@v6
+        with:
+          name: hosts-manager-${{ matrix.platform }}
+          path: dist/
+          if-no-files-found: error
