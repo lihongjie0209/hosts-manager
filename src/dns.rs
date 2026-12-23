@@ -189,6 +189,28 @@ fn forward(
     Ok(bytes)
 }
 
+// Probe the root NS set, so no user domain is sent during activation.
+pub(crate) fn check_upstream(pool: &[SocketAddr]) -> Result<()> {
+    use hickory_proto::{op::Query, rr::Name};
+    let mut q = Message::new();
+    q.set_id(rand::random())
+        .set_recursion_desired(true)
+        .add_query(Query::query(Name::root(), RecordType::NS));
+    let wire = q.to_vec()?;
+    let end = Instant::now() + Duration::from_secs(4);
+    for addr in pool {
+        if let Ok(bytes) = forward(*addr, &wire, &q, false, end.min(Instant::now() + ATTEMPT))
+            && Message::from_vec(&bytes)?.response_code() == ResponseCode::NoError
+        {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            break;
+        }
+    }
+    anyhow::bail!("上游 DNS 未通过根域 NS 查询，请检查地址或网络")
+}
+
 enum Job {
     Udp(Arc<UdpSocket>, SocketAddr, Vec<u8>),
     Tcp(TcpStream),
@@ -212,6 +234,25 @@ impl Job {
     }
 }
 
+fn bind_pair(addr: SocketAddr) -> io::Result<(UdpSocket, TcpListener)> {
+    for attempt in 0..32 {
+        // Adjacent ports can all be excluded by Hyper-V. Draw a fresh
+        // candidate on each retry and retain both sockets once bound.
+        let mut candidate = addr;
+        if addr.port() == 0 && attempt > 0 {
+            use rand::Rng;
+            candidate.set_port(rand::thread_rng().gen_range(20000..60000));
+        }
+        let pair = TcpListener::bind(candidate)
+            .and_then(|tcp| UdpSocket::bind(tcp.local_addr()?).map(|udp| (udp, tcp)));
+        match pair {
+            Err(_) if addr.port() == 0 && attempt < 31 => continue,
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
 pub struct Server {
     addrs: Vec<SocketAddr>,
     snapshot: Arc<RwLock<Arc<Snapshot>>>,
@@ -230,11 +271,11 @@ impl Server {
         let mut bound = Vec::new();
         for &addr in addrs {
             ensure!(addr.ip().is_loopback(), "仅允许在本机回环地址监听");
-            let udp = UdpSocket::bind(addr)?;
+            let (udp, tcp) = bind_pair(addr)?;
             udp.set_read_timeout(Some(POLL))?;
             udp.set_write_timeout(Some(POLL))?;
             let addr = udp.local_addr()?;
-            let tcp = TcpListener::bind(addr)?;
+
             tcp.set_nonblocking(true)?;
             bound.push(addr);
             sockets.push((Arc::new(udp), tcp));

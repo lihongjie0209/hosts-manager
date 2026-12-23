@@ -9,7 +9,7 @@ function Select-ActiveAdapter {
     if (!$nic.HardwareInterface -or $nic.Status -ne 'Up') { throw 'Not an active physical network adapter' }
     $other = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.ifIndex -ne $nic.ifIndex } |
         ForEach-Object { Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex } |
-        Where-Object { $_.ServerAddresses.Count })
+        ForEach-Object { $_.ServerAddresses } | Where-Object { $_ -and $_ -notlike 'fec0:0:0:ffff::*' })
     if ($other.Count) { throw 'Other active DNS adapters detected' }
     return $nic
 }

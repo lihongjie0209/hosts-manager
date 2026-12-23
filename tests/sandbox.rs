@@ -1,0 +1,90 @@
+//! Exercise the packaged executable, including IPC. Never use a native adapter.
+use hickory_proto::{
+    op::{Message, Query},
+    rr::{Name, RecordType},
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    net::{SocketAddr, UdpSocket},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+
+fn cli(dir: &Path, args: &[&str], ok: bool) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_hosts-manager"))
+        .arg("--sandbox")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.success(),
+        ok,
+        "{args:?} {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+fn run(dir: &Path, args: &[&str]) -> Value {
+    serde_json::from_str(&cli(dir, args, true)).unwrap()
+}
+fn query(addr: SocketAddr, domain: &str) -> Vec<String> {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.connect(addr).unwrap();
+    let mut msg = Message::new();
+    msg.add_query(Query::query(
+        Name::from_ascii(domain).unwrap(),
+        RecordType::A,
+    ));
+    s.send(&msg.to_vec().unwrap()).unwrap();
+    let mut buf = [0u8; 512];
+    let len = s.recv(&mut buf).unwrap();
+    let res = Message::from_vec(&buf[..len]).unwrap();
+    res.answers().iter().map(|a| a.data().to_string()).collect()
+}
+#[test]
+fn migrate_switch_pause_undo() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let file = dir.join("hosts");
+    let original = "\u{feff}127.0.0.1 localhost\r\n10.0.0.2 example.test host.test # 测试\r\ninvalid wrong\r\n";
+    fs::write(&file, original).unwrap();
+    cli(dir, &["takeover"], false);
+    let preview = run(dir, &["status"]);
+    assert_eq!(preview["rules"], 2);
+    assert_eq!(preview["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    let state = run(dir, &["takeover", "--confirm"]);
+    let addr = state["listeners"][0].as_str().unwrap().parse().unwrap();
+    assert_eq!(query(addr, "example.test"), ["10.0.0.2"]);
+    let mut config = run(dir, &["export"]);
+    config["profiles"].as_array_mut().unwrap().push(json!({
+        "name":"开发","rules":[{"enabled":true,"domain":"*.example.test","ip":"127.0.0.7","comment":""}],"upstreams":[]
+    }));
+    config["active"] = json!(1);
+    fs::write(dir.join("config.json"), config.to_string()).unwrap();
+    let settings = dir.join("config.json");
+    let import = ["import", settings.to_str().unwrap()];
+    let next = run(dir, &import);
+    assert_eq!(state["listeners"], next["listeners"]);
+    assert_eq!(query(addr, "dev.example.test"), ["127.0.0.7"]);
+    assert!(query(addr, "example.test").is_empty());
+    config["active"] = json!(42);
+    fs::write(settings.as_path(), config.to_string()).unwrap();
+    cli(dir, &import, false);
+    assert_eq!(query(addr, "dev.example.test"), ["127.0.0.7"]);
+    assert_eq!(run(dir, &["disable"])["enabled"], false);
+    let baseline = state["baseline"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), baseline);
+    assert_eq!(run(dir, &["enable"])["active"], "开发");
+    fs::write(&file, "# external").unwrap();
+    cli(dir, &["undo", "--confirm"], false);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "# external");
+    fs::write(&file, baseline).unwrap();
+    assert_eq!(run(dir, &["undo", "--confirm"])["managed"], false);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    cli(dir, &["shutdown"], true);
+}

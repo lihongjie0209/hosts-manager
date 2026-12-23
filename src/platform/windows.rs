@@ -17,7 +17,32 @@ struct Family {
 fn ps(script: &str) -> Result<String> {
     let root = std::env::var("SystemRoot")?;
     let exe = format!(r"{root}\System32\WindowsPowerShell\v1.0\powershell.exe");
-    command(&exe, &["-NoProfile", "-NonInteractive", "-Command", script])
+    command(&exe, &["-NoProfile", "-NonInteractive", "-Command", script]).map_err(|error| {
+        let text = error.to_string();
+        for (pattern, message) in [
+            (
+                "Expected one default interface",
+                "未找到唯一默认网卡，请检查多条默认路由和 VPN。",
+            ),
+            (
+                "NRPT policy detected",
+                "检测到受管 DNS 策略，无法保留分域解析。",
+            ),
+            (
+                "Other active DNS adapters detected",
+                "其他活动网卡也配置了 DNS，暂不支持同时接管。",
+            ),
+            (
+                "Not an active physical network adapter",
+                "仅支持活动的物理网卡。",
+            ),
+        ] {
+            if text.contains(pattern) {
+                return anyhow::anyhow!(message);
+            }
+        }
+        error
+    })
 }
 const SCRIPT: &str = include_str!("windows.ps1");
 

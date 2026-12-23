@@ -32,7 +32,13 @@ impl Snapshot {
 }
 
 fn command(exe: &str, args: &[&str]) -> Result<String> {
-    let out = Command::new(exe)
+    let mut cmd = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let out = cmd
         .args(args)
         .env("LC_ALL", "C")
         .output()
