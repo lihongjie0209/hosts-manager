@@ -301,6 +301,24 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_reasserting_its_peer_needs_reapply_with_current_rollback_data() -> Result<()> {
+        let mut old = item("198.18.0.2", true, true).link.unwrap();
+        old.families[0].servers.clear();
+        let mut current = item("198.18.0.2", false, true);
+        current.link.as_mut().unwrap().point = Some("198.18.0.1".parse()?);
+        assert!(!reuse(&mut current, &old)?);
+        assert!(!current.link.as_ref().unwrap().families[0].auto);
+        assert!(promote_if(std::slice::from_mut(&mut current), |_| false).is_none());
+        assert!(promote_if(std::slice::from_mut(&mut current), |_| true).is_some());
+        for addr in ["198.18.0.6", "192.0.2.1"] {
+            let mut wrong = item(addr, false, true);
+            wrong.link.as_mut().unwrap().point = Some("198.18.0.1".parse()?);
+            assert!(reuse(&mut wrong, &old).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn requires_one_verified_tunnel() {
         let tunnel = || item("198.19.0.2", false, true);
         let mut links = [item("192.0.2.1", true, false), tunnel()];

@@ -640,6 +640,28 @@ fn probe_dns(addr: SocketAddr, domain: &str) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
+    fn hosts_line_endings_allow_resume_but_external_rules_are_preserved() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let paths = Paths::new(Some(tmp.path()))?;
+        let mut service = Service::open(paths.clone())?;
+        service.enable(Some(service.view()?))?;
+        service.recover()?;
+        let baseline = service.view()?.baseline;
+        let formatted = format!("{}\r\n", baseline.lines().collect::<Vec<_>>().join("\r\n"));
+        fs::write(&paths.hosts, &formatted)?;
+        assert!(!service.view()?.network.summary.contains("外部修改"));
+        service.enable(None)?;
+        assert_eq!(paths.read()?, formatted);
+        service.recover()?;
+        let conflict = format!("{formatted}192.0.2.10 example.test\n");
+        fs::write(&paths.hosts, &conflict)?;
+        assert!(service.view()?.network.summary.contains("外部修改"));
+        assert!(service.enable(None).is_err());
+        assert_eq!(paths.read()?, conflict);
+        Ok(())
+    }
+
+    #[test]
     fn stale_preview_does_not_overwrite_changes() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let p = Paths::new(Some(tmp.path()))?;
