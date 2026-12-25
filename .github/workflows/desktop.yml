@@ -70,6 +70,11 @@ jobs:
           restore-keys: |
             desktop-${{ matrix.platform }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
 
+      - name: Test offline adapter and tunnel recovery
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/test-dns-recovery.ps1
+
       - name: Build and test release binaries
         run: |
           cargo build --release --locked

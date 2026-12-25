@@ -64,7 +64,7 @@ struct Discovered {
     families: serde_json::Value,
 }
 
-fn candidates(json: &str) -> Result<Vec<Candidate<Link>>> {
+pub(super) fn candidates(json: &str) -> Result<Vec<Candidate<Link>>> {
     let discovered: Vec<Discovered> = serde_json::from_str(json)?;
     Ok(discovered
         .into_iter()
@@ -105,20 +105,24 @@ fn candidates(json: &str) -> Result<Vec<Candidate<Link>>> {
 // Windows can drop a tunnel's transient DNS setting after a reset. Check
 // only the opposite usable host on a verified /30 tunnel, never scan a subnet.
 // Keep the real DNS family snapshots unchanged for rollback.
+fn tunnel_peer(link: &Link) -> Option<IpAddr> {
+    let ip = link.point?;
+    let [198, 18 | 19, _, last] = ip.octets() else {
+        return None;
+    };
+    (link.tunnel && matches!(last & 3, 1 | 2))
+        .then(|| IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip) ^ 3)))
+}
+
 fn fill_peer(c: &mut Candidate<Link>, probe: impl FnOnce(SocketAddr) -> bool) {
     let Some(link) = &c.link else { return };
     if !link.tunnel || !c.ips.is_empty() || !link.families.iter().any(|f| f.version == 4 && f.auto)
     {
         return;
     }
-    let Some(ip) = link.point else { return };
-    let [198, 18 | 19, _, last] = ip.octets() else {
+    let Some(peer) = tunnel_peer(link) else {
         return;
     };
-    if !matches!(last & 3, 1 | 2) {
-        return;
-    }
-    let peer = IpAddr::V4(std::net::Ipv4Addr::from(u32::from(ip) ^ 3));
     if probe(SocketAddr::new(peer, 53)) {
         c.ips.push(peer)
     }
@@ -205,6 +209,13 @@ pub(super) fn reuse(current: &mut Candidate<Link>, old: &Link) -> Result<bool> {
             if let Some(ips) = dhcp {
                 family.servers = ips;
             }
+        } else if family.version == 4
+            && !family.auto
+            && matches!(family.servers.as_slice(), [ip] if Some(*ip) == tunnel_peer(now))
+        {
+            // Keep the newly advertised peer as rollback data. The smart plan
+            // must still verify Fake-IP before it can write either family.
+            owned = false;
         } else {
             ensure!(
                 family.auto == backup.auto && (family.auto || family.servers == backup.servers),
@@ -387,7 +398,7 @@ mod tests {
 
 #[cfg(all(test, windows))]
 #[test]
-#[ignore = "requires a running Windows Mihomo TUN with Fake-IP"]
+#[ignore = "requires an unmanaged Windows Mihomo TUN with Fake-IP"]
 fn live_mihomo_discovery_read_only() {
     let (network, _) = super::inspect(false, Policy::Smart);
     assert!(network.proxy.is_some(), "{}", network.summary);

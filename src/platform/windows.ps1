@@ -73,9 +73,30 @@ if ($null -eq $snapshot) {
     ConvertTo-Json -InputObject $adapters -Compress -Depth 6
 } else {
     $nic = @(Get-NetAdapter -IncludeHidden | Where-Object { [guid]$_.InterfaceGuid -eq [guid]$snapshot.guid })
-    # An ephemeral tunnel can be removed together with its virtual driver.
-    # Never skip a missing physical device, or follow a recycled interface index.
-    if (!$enable -and $snapshot.tunnel -and $nic.Count -eq 0) { return }
+    if (!$enable -and $nic.Count -eq 0) {
+        if ($snapshot.tunnel) { return }
+        # Unplugged USB adapters retain their overrides across reconnects.
+        # Only restore the exact loopback marker under the saved interface GUID.
+        $guid = ([guid]$snapshot.guid).ToString('B')
+        foreach ($old in $snapshot.families) {
+            if ($old.version -eq 4) { $service='Tcpip'; $local='127.0.0.1' }
+            elseif ($old.version -eq 6) { $service='Tcpip6'; $local='::1' }
+            else { throw 'Invalid IP version' }
+            $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$service\Parameters\Interfaces\$guid"
+            if (!(Test-Path -LiteralPath $key)) { continue }
+            $target = if ($old.auto) { '' } else { $old.servers -join ',' }
+            if ((Get-ItemProperty -LiteralPath $key).NameServer -ne $local) { continue }
+            if (Get-NetAdapter -IncludeHidden | Where-Object { [guid]$_.InterfaceGuid -eq [guid]$snapshot.guid }) {
+                throw 'Adapter reconnected during recovery'
+            }
+            if ((Get-ItemProperty -LiteralPath $key).NameServer -ne $local) { continue }
+            Set-ItemProperty -LiteralPath $key -Name NameServer -Value $target
+            if ((Get-ItemProperty -LiteralPath $key).NameServer -ne $target) {
+                throw 'Offline DNS recovery failed'
+            }
+        }
+        return
+    }
     if ($nic.Count -ne 1) { throw 'Original adapter unavailable' }
     $nic = $nic[0]
     if ($snapshot.tunnel -and !(Test-ProxyTunnel $nic)) { throw 'Tunnel identity changed' }
@@ -93,6 +114,18 @@ if ($null -eq $snapshot) {
             $owned = !$current.auto -and ($current.servers -join ',') -eq $local
             $same = $current.auto -eq $old.auto -and (($current.servers -join ',') -eq ($old.servers -join ','))
             if (($enable -and $owned) -or (!$enable -and ($same -or ($old.auto -and $current.auto)))) { continue }
+            # A restarted tunnel may already have restored its own /30 peer.
+            if (!$enable -and $snapshot.tunnel -and $v -eq 4 -and !$owned -and $current.servers.Count -eq 1) {
+                $points = @(Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 |
+                    Where-Object { $_.PrefixLength -eq 30 -and $_.AddressState -eq 'Preferred' })
+                if ($points.Count -eq 1) {
+                    $bytes = ([ipaddress]$points[0].IPAddress).GetAddressBytes()
+                    if ($bytes[0] -eq 198 -and $bytes[1] -in 18,19 -and ($bytes[3] -band 3) -in 1,2) {
+                        $bytes[3] = $bytes[3] -bxor 3
+                        if ($current.servers[0] -eq ($bytes -join '.')) { continue }
+                    }
+                }
+            }
             if (($enable -and !$same) -or (!$enable -and !$owned)) { throw "External DNS change on IPv$v" }
             if (!$enable -and $old.auto) {
                 $entry | Set-DnsClientServerAddress -ResetServerAddresses

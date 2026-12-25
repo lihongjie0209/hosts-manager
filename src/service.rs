@@ -72,6 +72,13 @@ pub struct View {
     pub logging: bool,
 }
 
+fn matches_baseline(current: &str, baseline: &str) -> bool {
+    fn lines(text: &str) -> impl Iterator<Item = &str> {
+        text.lines().filter(|line| !line.trim().is_empty())
+    }
+    lines(current).eq(lines(baseline))
+}
+
 pub fn import(original: &str, baseline: &str) -> rules::Report {
     let mut report = rules::parse_hosts(original);
     let base = rules::parse_hosts(baseline);
@@ -243,7 +250,11 @@ impl Service {
             );
         };
         let mut network = s.network.clone();
-        if self.paths.read().ok().as_ref() != Some(&s.baseline) {
+        if !self
+            .paths
+            .read()
+            .is_ok_and(|text| matches_baseline(&text, &s.baseline))
+        {
             network.summary.push_str(" · hosts 已被外部修改")
         }
         Ok(View {
@@ -319,15 +330,15 @@ impl Service {
             s.phase = Phase::Active;
             s
         };
-        let expected = if first.is_some() {
-            &state.original
+        let current = self.paths.read()?;
+        if first.is_some() {
+            ensure!(current == state.original, "hosts 内容已变化，请重新检查");
         } else {
-            &state.baseline
-        };
-        ensure!(
-            self.paths.read()? == *expected,
-            "hosts 内容已变化，请重新检查"
-        );
+            ensure!(
+                matches_baseline(&current, &state.baseline),
+                "hosts 已被外部修改，请先备份并处理新增记录后重新启用"
+            );
+        }
         rules::validate(&state.config)?;
         let (network, snapshot) =
             platform::inspect(self.paths.sandbox, state.network.policy.clone());
@@ -443,10 +454,12 @@ impl Service {
             }
             Action::Pulse => {
                 let revision = self.state.as_ref().map_or(0, |s| s.revision);
-                let external = self
-                    .state
-                    .as_ref()
-                    .is_some_and(|s| self.paths.read().as_ref().ok() != Some(&s.baseline));
+                let external = self.state.as_ref().is_some_and(|s| {
+                    !self
+                        .paths
+                        .read()
+                        .is_ok_and(|text| matches_baseline(&text, &s.baseline))
+                });
                 Ok(serde_json::to_vec(&(
                     revision,
                     self.server.is_some(),
@@ -515,10 +528,13 @@ impl Service {
             Action::Save(config) => self.save(config)?,
             Action::Undo => {
                 let mut state = self.state.clone().context("尚未接管")?;
+                let current = self.paths.read()?;
                 ensure!(
-                    self.paths.read()? == state.baseline,
+                    matches_baseline(&current, &state.baseline),
                     "hosts 已被其他程序修改，已阻止覆盖。请先保留外部更改并还原基线"
                 );
+                // Preserve the exact compare-before-replace check in recover().
+                state.baseline = current;
                 state.phase = Phase::Undoing;
                 self.commit(state)?;
                 self.recover()?;

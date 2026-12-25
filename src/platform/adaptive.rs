@@ -191,6 +191,32 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn handoff_requires_fake_ip_before_reclaiming_a_restarted_tunnel() -> Result<()> {
+        let mut old = previous();
+        old.additional
+            .push(serde_json::from_value(serde_json::json!({
+                "guid":"tun", "name":"Mihomo", "tunnel":true,
+                "families":[{"version":4,"auto":true,"servers":[]}]
+            }))?);
+        old.attempted = 2;
+        let live = || {
+            let restarted = windows::candidates(r#"[{"name":"Mihomo","guid":"tun","smart":false,"tunnel":true,"point":"198.18.0.1","families":[{"version":4,"auto":false,"servers":["198.18.0.2"]}]}]"#).unwrap().remove(0);
+            vec![candidate("wifi", "192.0.2.1", false), restarted]
+        };
+        assert!(plan(&old, live(), |_| None).is_err());
+        let change = plan(&old, live(), promote)?;
+        assert_eq!(change.network.targets, ["wifi", "tun"]);
+        assert_eq!(change.writes.len(), 2);
+        assert_eq!(change.retirements[0].guid, "lan");
+        assert_eq!(change.staged.len_total(), 3);
+        assert_eq!(
+            change.snapshot.upstreams,
+            ["198.18.0.2:53".parse::<SocketAddr>()?]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn rollback_only_attempted_additions_keeps_staged_union() -> Result<()> {
         let change = plan(
             &previous(),
@@ -243,4 +269,25 @@ mod tests {
             .is_err()
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires an active Windows smart session using Mihomo Fake-IP"]
+fn live_active_mihomo_replan_read_only() -> Result<()> {
+    let path = crate::files::Paths::new(None)?.dir.join("journal.json");
+    let journal: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    assert_eq!(journal["phase"], "Active");
+    assert_eq!(journal["network"]["policy"], "smart");
+    let old: Snapshot = serde_json::from_value(journal["snapshot"].clone())?;
+    let transition = replan(&old)?;
+    assert!(transition.network.proxy.is_some());
+    assert!(transition.snapshot.links().any(|link| !link.tunnel));
+    println!(
+        "{} active, {} pending writes, {} retiring",
+        transition.snapshot.len_total(),
+        transition.writes.len(),
+        transition.retirements.len()
+    );
+    Ok(())
 }

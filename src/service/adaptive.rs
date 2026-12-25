@@ -72,7 +72,9 @@ impl Service {
         if !plan.changed && next.network == old.network {
             return Ok(());
         }
-        ensure!(self.paths.read()? == old.baseline, "hosts 已被外部修改");
+        // Handoff only changes adapter DNS. External hosts entries still take
+        // precedence and are reported by View/Pulse, but must not strand DNS
+        // on a disconnected adapter. Never rewrite hosts here.
         let (profile, pool) = next.routing();
         let (previous, original_pool) = old.routing();
         if !plan.changed && pool == original_pool && next.network.targets == old.network.targets {
